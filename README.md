@@ -1,5 +1,7 @@
 # BOSS 直聘自动投递助手
 
+> 作者 / Author：[@liuzongtai123-hue](https://github.com/liuzongtai123-hue) · [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 LLM Agent + 固化 Workflow 的 BOSS 直聘自动投递 Chrome 扩展（Manifest V3），核心数据全程本地运行。
 
 > 免责声明：本项目仅供学习研究使用，请遵守目标平台的服务条款与相关法律法规，使用产生的一切后果由使用者自行承担。
