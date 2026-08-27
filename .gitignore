@@ -1,0 +1,31 @@
+# ---- 依赖 ----
+node_modules/
+
+# ---- 构建产物 ----
+dist/
+dist-persist/
+coverage/
+*.zip
+
+# ---- 日志 ----
+*.log
+build.log
+build_run.log
+
+# ---- 临时目录 ----
+.workbuddy_tmp_test/
+
+# ---- Vite / Vitest 时间戳临时文件 ----
+*.ts.timestamp-*.mjs
+
+# ---- 环境变量与密钥 ----
+.env
+.env.*
+!.env.example
+
+# ---- 系统 / 编辑器 ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

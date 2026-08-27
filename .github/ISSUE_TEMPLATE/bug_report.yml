@@ -1,0 +1,58 @@
+name: Bug 报告
+description: 遇到问题了？请按这个模板报上来，方便我们复现和定位
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！填得越具体，我们修得越快。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 简明描述你遇到的异常现象
+      placeholder: 例如：启动自动投递后，薪资判定把 150-200 误判为不在 100-400 范围内
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 一步步怎么操作能稳定触发
+      placeholder: |
+        1. 在选项页配置 XXX
+        2. 打开 BOSS 岗位页
+        3. 点「开始投递」
+        4. 观察到 XXX
+    validations:
+      required: true
+  - type: dropdown
+    id: llm-provider
+    attributes:
+      label: 使用的 LLM 服务商
+      options:
+        - 火山方舟 doubao
+        - 通义 qwen-vl
+        - DeepSeek
+        - OpenAI
+        - 智谱 GLM
+        - 其他 / 自定义网关
+        - 不确定
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志 / 截图
+      description: 扩展控制台（F12）的报错、或现象截图。请勿包含真实 API Key 或简历内容
+      placeholder: 粘贴报错文本或截图链接
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 自查
+      options:
+        - label: 我已确认使用的是最新代码（已重新 build 并重新加载扩展）
+        - label: 我没有在日志里泄露任何密钥或个人隐私

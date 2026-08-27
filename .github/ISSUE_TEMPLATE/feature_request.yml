@@ -1,0 +1,28 @@
+name: 功能建议
+description: 有个想法想加进来？告诉我们
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么问题？
+      description: 现在有什么痛点，或者哪个场景不够顺手
+      placeholder: 例如：希望能按城市筛选岗位，现在只能按薪资和关键词
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你期望的样子
+      description: 理想中这个功能怎么工作
+      placeholder: 在选项页加一个「目标城市」多选，投递时跳过非目标城市岗位
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充背景
+      description: 任何有助于理解的截图、参考链接、使用场景
+    validations:
+      required: false
