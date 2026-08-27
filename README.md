@@ -33,7 +33,7 @@ npm run typecheck  # TypeScript 类型检查
 
 1. 打开 `chrome://extensions`
 2. 开启右上角「开发者模式」
-3. 点击「加载已解压的扩展程序」，选择本项目的 `dist/` 目录
+3. 点击「加载已解压的扩展程序」，选择构建生成的 `dist/` 目录（`dist/` 为本地构建产物、不出现在仓库中，请先执行上面的 `npm run build`）
 
 ### 配置 LLM
 
