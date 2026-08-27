@@ -58,7 +58,6 @@ npm run typecheck  # TypeScript 类型检查
 
 - [PRD.md](docs/PRD.md) — 产品需求文档
 - [TECH_STACK.md](docs/TECH_STACK.md) — 技术方案
-- [AI_PROMPT_v2.md](docs/AI_PROMPT_v2.md) — LLM 提示词契约
 
 ## 参与贡献
 
