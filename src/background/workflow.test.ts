@@ -79,6 +79,8 @@ function makeCandidates(n: number, prefix = 'cand'): JobBrief[] {
 class FakeAgent implements DecisionAgent {
   matchAll = true;
   d4: D4Output = { is_risk: false, type: 'false_alarm', action: 'continue' };
+  /** D4 风控判定抛错（模拟 LLM 挂了、看不出是不是真风控） */
+  d4Throw = false;
   d5NextTag: string | null = null;
   /** D5 决策抛错（模拟 LLM 不可用） */
   d5Throw = false;
@@ -117,6 +119,7 @@ class FakeAgent implements DecisionAgent {
   }
   async detectAnomaly(): Promise<DecisionResult<D4Output>> {
     this.calls['D4'] = (this.calls['D4'] ?? 0) + 1;
+    if (this.d4Throw) throw new LLMUnavailableError('D4 simulate LLM unavailable');
     return dec('D4', this.d4);
   }
   async switchTag(): Promise<DecisionResult<any>> {
@@ -707,15 +710,10 @@ describe('WorkflowOrchestrator', () => {
     expect(bridge.sentCommands.some((c) => c.type === 'CLICK_AT')).toBe(false);
     expect(bridge.sentCommands.filter((c) => (c.type === 'SEND' || c.type === 'SEND_DETAIL_TAB')).length).toBe(5);
     expect(bridge.sentCommands.filter((c) => c.type === 'RETURN_TO_LIST').length).toBeGreaterThanOrEqual(5);
-    // 关键：每次进入 N11 决策前必须先 SCROLL_TO_TOP，把顶部 tab 栏带进视口，
-    // 否则 D7 截图拍不到 tab 会误判 found=false → 任务在推荐流刷完就过早终止。
-    const scrollTops = bridge.sentCommands.filter((c) => c.type === 'SCROLL_TO_TOP');
-    expect(scrollTops.length).toBeGreaterThanOrEqual(1);
-    // D7 截图由 captureScreenshot（deps，不走 bridge），文本点击在截图+决策之后；
-    // 故用「SCROLL_TO_TOP 出现在首个 N11 文本点击之前」间接验证：滚顶发生在切分区之前。
-    expect(bridge.sentCommands.indexOf(scrollTops[0])).toBeLessThan(
-      bridge.sentCommands.indexOf(textClicks[0]),
-    );
+    // 分区 tab 栏为固定栏（吸顶），滚动后始终在视口内，无需在 N11 决策前 SCROLL_TO_TOP
+    // 把页面拉回顶部——旧的"滚顶才能拍到 tab"假设已不成立；去掉回顶后还能保留
+    // RESTORE_LIST_PROGRESS 复位到的滚动位置，让下一轮 N3 接着往下扫而非从顶部重扫。
+    // 因此这里不再要求发送 SCROLL_TO_TOP。
     // 跨标签去重：某次 DISCOVER_JOBS 的 communicatedToday 包含首批 5 个 key
     const discoverWithComm = bridge.sentCommands.filter(
       (c) => c.type === 'DISCOVER_JOBS' && (c as any).communicatedToday?.length,
@@ -1096,27 +1094,43 @@ describe('WorkflowOrchestrator', () => {
     expect(bridge.sentCommands.some((c) => c.type === 'SEND_DETAIL_TAB')).toBe(false);
   });
 
-  it('17) 阶段11·D5 决策失败 → 抛 LLMUnavailableError（绝不当作"候选耗尽"提前正常结束）', async () => {
+  it('17) 阶段11·D5 决策失败 → 只提示不暂停：任务以 llm_blocked 结束（2026-08-30 口径变更）', async () => {
     // 场景：候选耗尽 → D7 视觉漏看 → DOM 兜底 → D5 文本决策也失败（LLM 挂了）。
-    // 旧实现 return false → 上层 state.done() 提前"正常结束"（用户看到任务完成但实际是 LLM 挂了）。
-    // 阶段 11 铁律：必须抛错，由 handleRunFailure 暂停。
+    // 历史：return false（误报"所有分区已投递完毕"）→ 阶段 11 改成抛错暂停
+    //       → 2026-08-30 用户要求 LLM 不稳不再暂停，改成「提示 + 结束但报真实原因」。
+    // 关键：绝不能报 all_exhausted（那会让用户以为岗位都投完了）。
     const agent = new FakeAgent();
     agent.d7Result = { found: false, current_label: null, next_label: null, bbox_frac: null, reason: 'no' };
     agent.d5Throw = true;
     const bridge = new FakeBridge(defaultResponder({ discoverCount: 1 }));
+    const events: any[] = [];
     const deps = buildDeps({
       agent,
       bridge,
       config: makeConfig({ target_count: 100 }),
       anomalyEvery: 100,
     });
+    deps.emit = (e: any) => {
+      events.push(e);
+    };
     const orch = new WorkflowOrchestrator(deps);
 
-    // run() 必须 reject（D5 失败抛 LLMUnavailableError），而不是返回后状态=done
-    await expect(orch.run('task_17')).rejects.toThrow(/D5 分区切换决策失败/);
-    // 状态绝不能是"提前正常完成"
-    expect(deps.state.status).not.toBe('done');
+    // 不再 reject：任务自行收尾
+    await orch.run('task_17');
+    // 也不是暂停态（用户要求：LLM 不稳不给暂停态）
+    expect(deps.state.status).not.toBe('paused');
+    expect(deps.state.status).toBe('done');
     expect(agent.calls['D5'] ?? 0).toBeGreaterThanOrEqual(1);
+
+    // 结束原因必须明确是「模型不可用」而不是「都投完了」
+    const end = events.find((e) => e.type === 'TASK_END');
+    expect(end).toBeTruthy();
+    expect(end.reason).toBe('llm_blocked');
+    expect(end.message).toContain('模型持续不可用');
+    expect(end.message).not.toContain('已投递完毕');
+    // 给用户可见的提示（warn 级，不是把任务打成异常终止）
+    const notifies = events.filter((e) => e.type === 'NOTIFY');
+    expect(notifies.some((e) => String(e.message).includes('模型持续不可用'))).toBe(true);
   });
 
   it('18) 发送失败岗位持久化 failedKeys：任务重启（新 run）后不再被反复发现、反复 D2', async () => {
@@ -1407,5 +1421,163 @@ describe('WorkflowOrchestrator', () => {
     // 通常 0~1 个周期性 TASK_TICK 残留。最终心跳 setInterval 句柄已清。
     expect(tickEvents.length).toBeLessThanOrEqual(2);
     expect((orch as any).tickTimer).toBeNull();
+  });
+
+  it('27) D2 的 LLM 类失败不写持久化 failedKeys：换模型续跑还能把岗位捞回来（2026-08-30 修复）', async () => {
+    // 老行为：单岗失败一律 state.markFailed()（"今日内不再碰"的强去重，跨 run 生效）。
+    // 对页面卡死类失败是对的，但 LLM 抖动时岗位本身没问题——一旦落盘，
+    // 用户换个好模型再点开始，这批岗位今天内再也投不出去，等于把"模型抽风"变成"永久漏投"。
+    const persistence = new MemoryStatePersistence();
+    const responder = (cmd: CSCommand): CSResult => {
+      if (cmd.type === 'DISCOVER_JOBS') {
+        const comm = new Set(cmd.communicatedToday ?? []);
+        const session = new Set(cmd.sessionSeenKeys ?? []);
+        // 只给 1 个候选，且发现次数用尽后返回空（避免无限续跑）
+        const cands = makeCandidates(1).filter((c) => !comm.has(c.job_key) && !session.has(c.job_key));
+        return {
+          type: 'JOBS_DISCOVERED',
+          candidates: cands,
+          stats: { scrollCount: 1, totalSeen: 1, matched: cands.length, deduped: 0, exitReason: 'candidates_full' },
+          dedupLogs: [],
+        };
+      }
+      return defaultResponder()(cmd);
+    };
+
+    // ---- run1：D2 全程抛 LLMUnavailableError（模拟模型挂了）----
+    const agent1 = new FakeAgent();
+    agent1.d2Throw = true;
+    const deps1 = buildDeps({
+      agent: agent1,
+      bridge: new FakeBridge(responder),
+      config: makeConfig({ target_count: 1 }),
+      persistence,
+    });
+    await new WorkflowOrchestrator(deps1).run('task_27_run1');
+
+    expect(deps1.state.failed).toBeGreaterThanOrEqual(1); // 失败计数照常
+    // 关键：不能落进持久化失败集合
+    expect(deps1.state.failedKeys.has('cand_0')).toBe(false);
+
+    // ---- run2：模型恢复（D2 正常），共享同一 persistence ----
+    const agent2 = new FakeAgent();
+    const bridge2 = new FakeBridge(responder);
+    const deps2 = buildDeps({
+      agent: agent2,
+      bridge: bridge2,
+      config: makeConfig({ target_count: 1 }),
+      persistence,
+    });
+    await new WorkflowOrchestrator(deps2).run('task_27_run2');
+
+    // 岗位被重新捞起并成功发出（换模型续跑不再漏投）
+    expect(agent2.calls['D2'] ?? 0).toBeGreaterThanOrEqual(1);
+    expect(deps2.state.sent).toBe(1);
+  });
+
+  it('28) D7 视觉决策失败 → 转 DOM+D5 兜底，任务不暂停（2026-08-30 口径变更）', async () => {
+    // 老行为：D7 调用失败直接抛 LLMUnavailableError → 冒泡 handleRunFailure → 任务暂停。
+    // 新行为：弹提示 + 转 DOM 兜底（"切哪个分区"仍由 D5 这个 LLM 节点决定，不是代码规则顶替）。
+    const agent = new FakeAgent();
+    agent.d7Throw = true; // D7 视觉调用失败
+    agent.d5NextTag = '前端'; // DOM 兜底的 D5 决策成功
+    const events: any[] = [];
+    const deps = buildDeps({ agent, bridge: new FakeBridge(defaultResponder({ discoverCount: 0 })) });
+    deps.emit = (e: any) => {
+      events.push(e);
+    };
+    const orch = new WorkflowOrchestrator(deps);
+    await orch.run('task_28');
+
+    // 不该抛错、不该进暂停态
+    expect(deps.state.status).not.toBe('paused');
+    // 有 LLM 不稳定提示
+    const notifies = events.filter((e) => e.type === 'NOTIFY' && e.level === 'warn');
+    expect(notifies.some((e) => String(e.message).includes('LLM 连接不稳定'))).toBe(true);
+    // D7 失败后确实转到了 DOM 兜底：LIST_JOB_SECTIONS 被扫过、D5 被调用过
+    expect((deps.bridge as any).sentCommands.some((c: any) => c.type === 'LIST_JOB_SECTIONS')).toBe(true);
+    expect(agent.calls['D5'] ?? 0).toBeGreaterThanOrEqual(1);
+    // 最终正常结束（真实原因由具体分支给：这里分区切换成功后续无候选 → all_exhausted）
+    const end = events.find((e) => e.type === 'TASK_END');
+    expect(end).toBeTruthy();
+    expect(end.reason).not.toBe('exception');
+  });
+
+  it('29) D4 风控判定失败仍暂停（安全优先，用户 2026-08-30 明确要求）', async () => {
+    // D1/D2/D5/D7 已全部改成"只提示不暂停"，唯独 D4 保留暂停：
+    // D4 出错意味着"看不出账号是不是已经被风控"，继续盲投可能把滑块/登录失效越捅越严重。
+    const agent = new FakeAgent();
+    agent.d4Throw = true;
+    const events: any[] = [];
+    const deps = buildDeps({
+      agent,
+      bridge: new FakeBridge(defaultResponder({ precheckSignal: 'suspected_captcha' })),
+      config: makeConfig({ target_count: 5 }),
+      anomalyEvery: 1,
+    });
+    deps.emit = (e: any) => {
+      events.push(e);
+    };
+    const orch = new WorkflowOrchestrator(deps);
+    await orch.run('task_29');
+
+    expect(deps.state.status).toBe('paused');
+    expect(deps.state.pauseReason).toBe('llm_error');
+    const end = events.find((e) => e.type === 'TASK_END');
+    expect(end?.reason).toBe('llm_error');
+    // 提示要说明是"为安全起见暂停"，而不是含糊的"任务异常"
+    const errNotify = events.filter((e) => e.type === 'NOTIFY' && e.level === 'error');
+    expect(errNotify.some((e) => String(e.message).includes('风控判定'))).toBe(true);
+  });
+
+  /**
+   * 计数口径回归（2026-08-30 修复）。
+   *
+   * 最终报告展示「已处理 X | 发送 Y | 跳过 Z | 失败 W」，用户默认这四个数能对上：
+   *     X === Y + Z + W
+   * 历史上两处漏洞会让等式崩掉，用户看到的就是"显示投了 31 个，实际只送到 9 个"：
+   *   1. D1 结果越界 / 防重跳过：只记 processed，没记 skipped → 已处理虚高
+   *   2. 前置硬校验拦截：只记 skipped，没记 processed → 跳过反过来超过已处理
+   * 本用例把两个场景都跑一遍，锁死等式，防止后续改动悄悄破坏。
+   */
+  describe('30) 计数口径：已处理 === 发送 + 跳过 + 失败', () => {
+    it('30a) 正常投递场景：全部发送成功', async () => {
+      const agent = new FakeAgent();
+      const deps = buildDeps({
+        agent,
+        bridge: new FakeBridge(defaultResponder()),
+        config: makeConfig({ target_count: 5 }),
+      });
+      const orch = new WorkflowOrchestrator(deps);
+
+      await orch.run('task_30a');
+
+      const s = deps.state;
+      expect(s.sent).toBe(5);
+      // 核心不变量：四个计数必须闭合
+      expect(s.processed).toBe(s.sent + s.skipped + s.failed);
+    });
+
+    it('30b) 前置硬校验全拦截场景：跳过数不得超过已处理数（历史漏洞）', async () => {
+      // 修复前：preHardFilter 只调 recordSkipped 不调 recordProcessed，
+      // 结果是 processed=0 而 skipped=5，报告出现「已处理 0 | 跳过 5」这种说不通的数字。
+      const agent = new FakeAgent();
+      const deps = buildDeps({
+        agent,
+        bridge: new FakeBridge(defaultResponder()),
+        config: makeConfig({ target_count: 100, job_keywords: ['不存在的关键词'] }),
+        anomalyEvery: 100,
+      });
+      const orch = new WorkflowOrchestrator(deps);
+
+      await orch.run('task_30b');
+
+      const s = deps.state;
+      expect(s.sent).toBe(0);
+      expect(s.skipped).toBe(5);
+      // 被硬校验拦截的岗位也确实"处理过"（提取过 JD、截过薪资图），必须计入已处理
+      expect(s.processed).toBe(5);
+      expect(s.processed).toBe(s.sent + s.skipped + s.failed);
+    });
   });
 });

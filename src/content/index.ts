@@ -23,7 +23,13 @@ import {
   expandMoreSections,
   collapseMoreSections,
 } from './boss-filter';
-import { snapshotClickableElements, clickByText, hoverByText, pressEscape } from './ui-action';
+import {
+  snapshotClickableElements,
+  clickByText,
+  hoverByText,
+  pressEscape,
+  dismissQuotaPopup,
+} from './ui-action';
 import { discoverJobs, getDedupLogs } from './job-discoverer';
 import { extractJobBriefAsync, extractDetailUrlFromPanel, openJobDetailByUrl } from './jd-extractor';
 import { saveListProgress, restoreListProgress } from './list-state';
@@ -116,6 +122,9 @@ async function handleCommand(cmd: CSCommand): Promise<CSResult> {
         const r = hoverByText(cmd.target_text ?? '');
         return { type: 'UI_ACTION_DONE', ok: r.ok, selected: false, detail: r.detail };
       }
+      // 点击前先关掉「每日沟通配额提醒」弹窗（纯 DOM，零 LLM；无弹窗时零开销）。
+      // 否则遮罩会吃掉点击导致"点了没反应"。只处理含"沟通机会"的提醒弹窗，不误关其他。
+      if (dismissQuotaPopup()) await sleep(150);
       const r = clickByText(cmd.target_text ?? '');
       return {
         type: 'UI_ACTION_DONE',
@@ -169,6 +178,8 @@ async function handleCommand(cmd: CSCommand): Promise<CSResult> {
 
     /* ---- 阶段 7 + 阶段 8 工作流接管 ---- */
     case 'SEND': {
+      // 点击前先关掉「每日沟通配额提醒」弹窗（覆盖列表页点「立即沟通」与聊天页点发送两种场景）
+      if (dismissQuotaPopup()) await sleep(150);
       // 已在聊天页：直接执行发送链路（回包即最终结果）
       if (findChatInput() !== null) {
         const result: SendResult = await executeSend(
@@ -379,6 +390,23 @@ async function handleCommand(cmd: CSCommand): Promise<CSResult> {
       };
     }
 
+    case 'RESTORE_SCROLL': {
+      /* 薪资截图完成后把页面复位到「本岗位卡片所在位置」。
+       * 纯滚动、无业务语义（符合铁律 B1）。目的：让用户看到的页面与正在处理的
+       * 岗位始终一致，而不是停在薪资截图时被拉去的顶部（2026-08-30）。 */
+      try {
+        if (typeof window.scrollTo === 'function') {
+          window.scrollTo({ top: cmd.y, left: 0, behavior: 'auto' });
+        } else if (document.documentElement) {
+          document.documentElement.scrollTop = cmd.y;
+        }
+      } catch {
+        /* 复位失败不影响主流程 */
+      }
+      await sleep(80);
+      return { type: 'SCROLL_RESTORED', y: window.scrollY ?? 0 };
+    }
+
     case 'STEP_PROGRESS': {
       // SW → CS：实时进度（7 步投递流水线），渲染页面顶部进度条
       updateStepProgress(cmd.payload);
@@ -448,6 +476,8 @@ async function handleCommand(cmd: CSCommand): Promise<CSResult> {
     case 'CLICK_AT': {
       // D7 视觉兜底：把归一化坐标换算成视口实际像素后点击该位置元素。
       // 视觉模型在截图中定位到分区标签，但我们的文本/选择器匹配失败时，用坐标直接点中。
+      // 点击前同样先关「沟通配额提醒」弹窗，防止遮罩把坐标点击吃掉。
+      if (dismissQuotaPopup()) await sleep(150);
       const w = typeof window !== 'undefined' ? window.innerWidth : 0;
       const h = typeof window !== 'undefined' ? window.innerHeight : 0;
       const x = Math.round(cmd.xf * w);

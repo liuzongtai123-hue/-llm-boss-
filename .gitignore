@@ -14,6 +14,7 @@ build_run.log
 
 # ---- 临时目录 ----
 .workbuddy_tmp_test/
+.workbuddy/
 
 # ---- Vite / Vitest 时间戳临时文件 ----
 *.ts.timestamp-*.mjs

@@ -319,3 +319,54 @@ export async function scrollOnce(opts: ScrollOnceOptions = {}): Promise<ScrollOn
     settledBy: reason,
   };
 }
+
+/* ---------------------------------------------------------------------------
+ * 把元素滚进视口（最小滚动）
+ * ------------------------------------------------------------------------- */
+
+export interface EnsureVisibleResult {
+  /** 是否真的发生了滚动（false = 元素本来就看得见，页面一动没动） */
+  scrolled: boolean;
+  scrollYBefore: number;
+  scrollYAfter: number;
+}
+
+/**
+ * 仅在元素**确实不在视口内**时才把它滚进来，且只滚最小距离。
+ *
+ * ⚠ 为什么不用 scrollIntoView({ block: 'center' })：center 无条件把元素拉到屏幕正中间，
+ * 对「右侧详情面板顶部的薪资元素」来说等于把整个页面拉回顶部 —— 左侧列表的
+ * 发现进度（滚到第几屏）被清零，下一轮 N3 又从第一屏重扫，用户看到的表现就是
+ * 「筛一个岗位页面就跳回顶部一次」（2026-08-30 修复）。
+ * nearest 在元素已可见时完全不滚动，页面位置纹丝不动。
+ */
+export function ensureVisible(
+  el: Element | null | undefined,
+  block: ScrollLogicalPosition = 'nearest',
+): EnsureVisibleResult {
+  const before = currentScrollY();
+  if (!el) return { scrolled: false, scrollYBefore: before, scrollYAfter: before };
+
+  let rect: DOMRect;
+  try {
+    rect = el.getBoundingClientRect();
+  } catch {
+    return { scrolled: false, scrollYBefore: before, scrollYAfter: before };
+  }
+
+  const vh = window.innerHeight || 0;
+  const alreadyVisible = rect.height > 0 && rect.top >= 0 && rect.bottom <= vh;
+  if (alreadyVisible) {
+    return { scrolled: false, scrollYBefore: before, scrollYAfter: before };
+  }
+
+  try {
+    el.scrollIntoView({ block, inline: 'nearest' });
+  } catch {
+    // jsdom / 极少数环境没有 scrollIntoView：静默降级，不阻断主流程
+    return { scrolled: false, scrollYBefore: before, scrollYAfter: currentScrollY() };
+  }
+
+  const after = currentScrollY();
+  return { scrolled: after !== before, scrollYBefore: before, scrollYAfter: after };
+}

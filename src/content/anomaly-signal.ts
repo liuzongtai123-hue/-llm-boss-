@@ -24,7 +24,13 @@ export type { AnomalySignal };
 export const ANOMALY_PATTERNS: Array<{ signal: AnomalySignal; re: RegExp }> = [
   { signal: 'suspected_login_expired', re: /重新登录|登录已过期|登录状态已失效|请先登录/ },
   { signal: 'suspected_captcha', re: /请按住滑块|拖动滑块|安全验证/ },
-  { signal: 'daily_limit_reached', re: /今日沟通次数已用完|今日沟通次数已达上限|今日沟通已达上限/ },
+  // 2026-08-30 修复：BOSS 真实弹窗文案是「您已达到沟通上限」+「您今天已与150位BOSS沟通，
+  // 休息一下，明天再来吧~」——旧正则只认「今日沟通次数…」系列，一个都不命中，导致
+  // 达到上限后任务继续跑。补上真实文案的特征词（"已达到沟通上限"/"明天再来"）。
+  {
+    signal: 'daily_limit_reached',
+    re: /今日沟通次数已用完|今日沟通次数已达上限|今日沟通已达上限|已达到沟通上限|已到沟通上限|明天再来|明日再来/,
+  },
 ];
 
 export interface AnomalyPrecheckDetail {

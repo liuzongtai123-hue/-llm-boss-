@@ -309,5 +309,68 @@ export function pressEscape(): { ok: boolean } {
   return { ok: true };
 }
 
+/**
+ * 检测并关闭 BOSS 的「每日沟通配额提醒」弹窗（纯 DOM，零 LLM 调用）。
+ *
+ * 真机文案（2026-08-30）：「您今天已与 120 位 BOSS 沟通，还剩 30 次沟通机会哦」。
+ * 识别锚点 = 弹窗正文含「沟通机会」：这是配额提醒的特有文案，登录失效/验证码等
+ * 其他弹窗不含此词，绝不误关（D4 仍负责判定"真用完"是否停机；本函数只负责把
+ * "还剩 N 次"的提醒点掉，让任务继续跑）。
+ *
+ * 保守原则：任何一步找不到就静默返回 false，不动页面、无副作用。
+ * 返回 true=检测到配额提醒弹窗并已点击关闭；false=没有这种弹窗或无法关闭。
+ */
+export function dismissQuotaPopup(): boolean {
+  // 1. 找可见且正文含「沟通机会」的元素，取文本最短者（= 弹窗正文本体，防容器聚合误配）
+  const hits: HTMLElement[] = [];
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, {
+    acceptNode(node) {
+      const el = node as HTMLElement;
+      if (!isVisible(el, { requireBox: false })) return NodeFilter.FILTER_SKIP;
+      if (!readText(el).includes('沟通机会')) return NodeFilter.FILTER_SKIP;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let cur: Node | null = walk.nextNode();
+  while (cur) {
+    hits.push(cur as HTMLElement);
+    cur = walk.nextNode();
+  }
+  if (hits.length === 0) return false;
+  hits.sort((a, b) => readText(a).trim().length - readText(b).trim().length);
+  const body = hits[0];
+
+  // 2. 向上找弹窗容器（class 含 dialog/modal/popup/layer/toast 的祖先）；找不到就用正文本体
+  let root: HTMLElement = body;
+  let p: HTMLElement | null = body.parentElement;
+  while (p && p !== document.body) {
+    const cls = (typeof p.className === 'string' ? p.className : '').toLowerCase();
+    if (['dialog', 'modal', 'popup', 'layer', 'toast'].some((k) => cls.includes(k))) {
+      root = p;
+      break;
+    }
+    p = p.parentElement;
+  }
+
+  // 3. 在弹窗容器内找关闭按钮（好/我知道了/确定/关闭/知道了），优先短文本（「好」）。
+  //    正文整句含"沟通机会"，会被 !includes 过滤，不会把正文当按钮。
+  const CLOSE_LABELS = ['好', '我知道了', '确定', '关闭', '知道了'];
+  const closeBtn = Array.from(
+    root.querySelectorAll<HTMLElement>('button, a, span, div, li'),
+  )
+    .filter(
+      (b) =>
+        b !== root &&
+        isVisible(b, { requireBox: false }) &&
+        CLOSE_LABELS.includes(readText(b).trim()) &&
+        !readText(b).includes('沟通机会'),
+    )
+    .sort((a, b) => readText(a).trim().length - readText(b).trim().length)[0];
+  if (!closeBtn) return false;
+
+  clickWithPointerEvents(closeBtn);
+  return true;
+}
+
 /* ---------- 测试导出 ---------- */
 export const __test__ = { isLeaf, isSelected };

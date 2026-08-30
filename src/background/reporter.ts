@@ -83,6 +83,19 @@ export interface FinalReportInput {
   decisionStats: DecisionStat[];
   /** 阶段 12：单岗耗时（毫秒）记录，用于验收「连续 30 岗单岗平均 ≤30 秒」 */
   jobTimingsMs?: number[];
+  /**
+   * 2026-08-30：LLM 熔断统计。
+   * 模型抽风时若每岗都跑满 2s→5s→10s 退避，任务会被拖成龟速；跳闸后这些等待被省掉。
+   * 这里记录跳闸次数与被快速跳过的岗位数，让"省了多少时间"在报告里可量化。
+   */
+  llmCircuit?: {
+    /** 跳闸次数（连续失败达到阈值的次数） */
+    trips: number;
+    /** 因跳闸被快速失败（没打网络）的 LLM 调用次数 */
+    shortCircuited: number;
+    /** 按"每岗原本要等满一整套退避（约 17s）"估算节省下来的毫秒数 */
+    savedMsEstimate: number;
+  };
 }
 
 export interface FinalReport {
@@ -177,6 +190,13 @@ export function buildFinalReport(input: FinalReportInput): FinalReport {
     md.push('');
     md.push(`- 单岗耗时：平均 ${(avg / 1000).toFixed(1)}s · 中位 ${(p50 / 1000).toFixed(1)}s · P90 ${(p90 / 1000).toFixed(1)}s · 最慢 ${(sorted[sorted.length - 1] / 1000).toFixed(1)}s（目标平均 ≤30s）`);
     md.push(`- 样本：${timings.length} 岗`);
+    // 2026-08-30：LLM 熔断统计（仅在确实跳闸时出现，正常任务不打扰用户）
+    const cb = input.llmCircuit;
+    if (cb && (cb.trips > 0 || cb.shortCircuited > 0)) {
+      md.push(
+        `- LLM 熔断：跳闸 ${cb.trips} 次 · 快速跳过 ${cb.shortCircuited} 次调用 · 相比每岗跑满退避约省下 ${(cb.savedMsEstimate / 1000).toFixed(0)} 秒`,
+      );
+    }
     md.push('');
   }
 
@@ -216,6 +236,7 @@ export function buildFinalReport(input: FinalReportInput): FinalReport {
           maxMs: sorted[sorted.length - 1],
         };
       })(),
+      llmCircuit: input.llmCircuit ?? null,
     },
     null,
     2,

@@ -2,13 +2,14 @@
 // jd-extractor.test.ts · 7 字段只读提取验收（右侧详情面板）
 // @vitest-environment jsdom
 // ============================================================================
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   extractJobBrief,
   extractJobBriefAsync,
   extractCardBrief,
   extractDetailUrlFromPanel,
   looksLikeDetailPage,
+  openJobDetailByUrl,
 } from './jd-extractor';
 
 describe('extractCardBrief · 列表页卡片', () => {
@@ -311,6 +312,33 @@ describe('extractJobBriefAsync · 点击左侧卡片打开详情面板', () => {
     const brief = await extractJobBriefAsync('/job_detail/notfound.html', 0);
 
     expect(brief.job_title).toBe('岗位A');
+  });
+
+  it('openJobDetailByUrl：面板标题未切换到目标岗位时不会立即返回（防薪资截图截到旧岗位）', async () => {
+    vi.useFakeTimers();
+    try {
+      // 去掉 beforeEach 给 #card-def 加的"同步切换标题"监听器（cloneNode 会丢弃事件监听器），
+      // 模拟真实场景：点击卡片后面板还停在上一个岗位（标题=岗位A），目标却是岗位B。
+      const cardB = document.querySelector('#card-def .job-card-box')!;
+      const clone = cardB.cloneNode(true) as HTMLElement;
+      cardB.parentElement!.replaceChild(clone, cardB);
+
+      const p = openJobDetailByUrl('/job_detail/def.html');
+      // 快进 600ms（sleep 120ms + 多轮 150ms 轮询）：标题仍是岗位A —— 旧代码这里早就 resolve true 了
+      await vi.advanceTimersByTimeAsync(600);
+      expect(document.querySelector('.job-detail-info .job-name')?.textContent).toBe('岗位A');
+      // 继续快进超过 3s 超时：必须返回 false，绝不带"旧岗位已就绪"的假信号
+      await vi.advanceTimersByTimeAsync(4000);
+      await expect(p).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('openJobDetailByUrl：面板标题已匹配目标岗位 → 正常返回 true', async () => {
+    // 卡片 abc 没有切换监听器，点击后面板标题保持"岗位A"，与卡片标题（岗位A）一致 → 立即匹配
+    const ok = await openJobDetailByUrl('/job_detail/abc.html');
+    expect(ok).toBe(true);
   });
 
   it('薪资元素滚动到视口后记录 salary_rect（供 D1 视觉判定）', async () => {

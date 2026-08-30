@@ -52,6 +52,7 @@ import type {
 } from '../shared/types';
 import { sleep, errMsg } from '../shared/utils';
 import { LLMUnavailableError, LLMError } from '../llm/adapter';
+import { llmCircuitBreaker } from '../llm/circuit-breaker';
 import { LLMParseError, LLMContractError } from '../agent/errors';
 import type { TaskStateMachine } from './task-state';
 import { matchesHardConstraints } from './hard-filter';
@@ -407,6 +408,21 @@ export class WorkflowOrchestrator {
   private d1BatchFailureStreak = 0;
 
   /**
+   * 本轮分区切换是否被 LLM 不可用挡住（D5 / D7 都失败）。
+   * 为真时主循环结束任务要报「模型持续不可用提前结束」，不能报「所有分区已投递完毕」。
+   */
+  private llmBlockedSwitch = false;
+
+  /**
+   * 2026-08-30 性能：本任务因熔断被快速跳过的岗位数，以及由此省下的等待时间。
+   * 省时按「原本要跑完整套退避（17s）」估算，仅用于最终报告的性能统计展示。
+   */
+  private llmShortCircuitedJobs = 0;
+  private llmSavedMsEstimate = 0;
+  /** 一次完整退避重试的耗时估算（2s+5s+10s + 抖动均值 ≈ 17s），用于报告里折算省下的时间 */
+  private static readonly FULL_BACKOFF_MS = 17_000;
+
+  /**
    * 任务开始时间戳（run() 启动时设）；用于 ctxEl 实时显示「用时 X 分 Y 秒」。
    * 2026-08-23 终态修复：CS 不再残留"投递进行中…"——任务结束后由 TASK_TICK
    * 把已过去秒数推到 BOSS 页面，浮层 ctxEl 显示「总用时 X 分 Y 秒」。
@@ -565,6 +581,42 @@ export class WorkflowOrchestrator {
     this.llmUnstableThrottle.lastReportAt = 0;
     // D1 整批失败连续计数也一并清零（跨任务不应累计）
     this.d1BatchFailureStreak = 0;
+    this.llmBlockedSwitch = false;
+  }
+
+  /**
+   * 2026-08-30 性能：LLM 熔断期间的退避等待。
+   *
+   * 熔断一旦跳闸，D1/D2 的调用会瞬间失败（不再走 2s/5s/10s 退避）。好处是不再每个
+   * 岗位白等 17s，坏处是任务会"刷"地一下把整批岗位全跳过——页面空转、报告刷屏，
+   * 而且冷却没过之前再多试也是白搭。
+   *
+   * 所以这里等一小会儿再继续：等到可以探测为止（单次最多 30s，避免长冷却时干等）。
+   * 关键区别：这是**运行中**的等待，任务状态仍是 running，不会进暂停态，
+   * 用户不需要点「继续」；期间页面进度条与报告区都有明确提示。
+   */
+  private async backoffForLlmCircuit(): Promise<void> {
+    const waitMs = llmCircuitBreaker.msUntilProbe();
+    if (waitMs <= 0) return; // 没跳闸，或冷却已过（下一岗就是半开探测），不等待
+    const capped = Math.min(waitMs, 30_000);
+    const sec = Math.ceil(capped / 1000);
+    this.log(`LLM 熔断中，等待 ${sec}s 后自动重试（任务保持运行，无需手动继续）`);
+    this.emitReport(`⏳ 模型暂时不可用，等待 ${sec} 秒后自动重试（任务不会暂停，已投递的岗位不受影响）`);
+    // 让用户看清卡在哪：把当前岗的「编辑开场白」步骤标成 waiting
+    this.emitStep(6, 'waiting', {
+      detail: `模型暂时不可用，${sec}s 后自动重试`,
+    });
+    await sleep(capped);
+  }
+
+  /** 判断一个异常是不是"LLM 不可用"类（可恢复，不该写持久化失败集合） */
+  private isLlmClassError(e: unknown): boolean {
+    return (
+      e instanceof LLMUnavailableError ||
+      e instanceof LLMError ||
+      e instanceof LLMParseError ||
+      e instanceof LLMContractError
+    );
   }
 
   /** 阶段 10：记录一条跳过原因（用于最终报告的「跳过原因分布」） */
@@ -697,11 +749,24 @@ export class WorkflowOrchestrator {
         this.deps.bridge.send({ type: 'RESTORE_LIST_PROGRESS' }),
       );
       if (res.type === 'LIST_PROGRESS_RESTORED') {
-        this.log(
-          res.restored
-            ? `列表进度已恢复：卡片 ${res.cardCount}/${res.targetCardCount}、滚动 ${res.scrollY}px（滚动 ${res.scrolls} 次，${res.reason}）`
-            : `列表进度未恢复（${res.reason}），本批从首屏继续`,
-        );
+        if (res.restored) {
+          this.log(
+            `列表进度已恢复：卡片 ${res.cardCount}/${res.targetCardCount}、滚动 ${res.scrollY}px（滚动 ${res.scrolls} 次，${res.reason}）`,
+          );
+        } else {
+          // 2026-08-30：恢复失败不再静默——「从首屏重扫」正是用户看到的
+          // "期望职位没刷完就到下一个分区"的直接原因，必须显式暴露失败原因（
+          // no_state / url_mismatch / stale / not_list_page），便于定位。
+          this.log(`列表进度未恢复（${res.reason}），本批从首屏继续`);
+          this.emitReport(
+            `⚠️ 列表进度未恢复（${res.reason}），本批将从列表顶部重新扫。` +
+              (res.reason === 'url_mismatch'
+                ? '回列表的 URL 与保存时不一致，位置没被记住。'
+                : res.reason === 'no_state'
+                  ? '离开列表前未保存进度。'
+                  : '位置未能复原。'),
+          );
+        }
       }
     } catch {
       /* 恢复失败不阻断：SEND 里 openJobDetailByUrl 会滚动兜底找卡片 */
@@ -721,13 +786,9 @@ export class WorkflowOrchestrator {
   private async reassertCurrentTag(): Promise<void> {
     if (!this.switchedAwayFromInitialTag) return;
     this.log('整页回列表：分区重选交由下一轮 N11 的 D7 视觉决策（代码层不重选）');
-    // 回列表后页面停在底部（restore 复位到离开前的滚动位置），先把视野滚到顶部，
-    // 保证下一轮 N11 的 D7 截图能拍到分区 tab 栏（与 trySwitchTag 的滚顶同理）。
-    try {
-      await withTimeout(5000, () => this.deps.bridge.send({ type: 'SCROLL_TO_TOP' }));
-    } catch {
-      /* best-effort */
-    }
+    // 分区 tab 为固定栏（吸顶），滚动后始终在视口内，无需滚回顶部；
+    // 保留 RESTORE_LIST_PROGRESS 复位到的滚动位置，下一轮 N3 接着往下扫即可，
+    // 而不是被拉回顶部从首屏重扫（这才是当初引入恢复进度的本意）。
   }
 
   /** 轮询直到当前页面是「就绪的列表页」（列表容器 + 卡片均已渲染），或超时 */
@@ -1009,12 +1070,26 @@ export class WorkflowOrchestrator {
         await this.ensureCurrentTagTracked(switchedTags);
         const switched = await this.trySwitchTag(switchedTags);
         if (!switched) {
+          // 2026-08-30：区分「真没分区了」和「模型挂了切不动」。
+          // 后者以前也走 all_exhausted，用户看到的是"所有分区已投递完毕"——
+          // 实际一个都没投，纯误导。改成明确报 llm_blocked，并说清可以换模型再开始续跑。
+          if (this.llmBlockedSwitch) {
+            const msg =
+              `模型持续不可用，分区切换（D5/D7）一直失败，任务提前结束（已沟通 ${state.sent} 个）。` +
+              `这不是投递完了——换更通畅的模型后再次点「开始」即可接着投，已投过的岗位不会重复。`;
+            this.log(`LLM 挡住分区切换，任务提前结束（sent=${state.sent}）`);
+            await state.done();
+            this.emitNotify('error', `🤖 ${msg}`);
+            this.emitTaskEnd('llm_blocked', msg);
+            return;
+          }
           this.log('无更多标签，任务完成');
           await state.done();
           // 任务结束事件：所有分区遍历完，仍无更多可投岗位。
           this.emitTaskEnd('all_exhausted', '所有求职意向分区已投递完毕，已无更多可投岗位');
           return;
         }
+        this.llmBlockedSwitch = false; // 切换成功 → 清除上一轮的 LLM 阻塞标记
         this.navigatedThisBatch = true; // 切标签也是导航，下一轮前需回列表（已在 SWITCH_TAG 内导航）
         continue;
       }
@@ -1144,6 +1219,18 @@ export class WorkflowOrchestrator {
               /* 单岗薪资截图/裁剪失败：该岗降级为纯文本薪资判断 */
             }
           }
+
+          // 薪资截图可能为了拍清薪资把页面滚到了别处（旧实现 block:'center'
+          // 甚至一路拉回顶部，列表发现进度因此丢失）。此刻截图已完成、坐标已消费，
+          // 把页面复位到本岗卡片位置：用户看到的页面 = 正在处理的岗位，
+          // 下一轮 N3 也从这里继续往下扫，而不是从第一屏重扫（2026-08-30）。
+          if (typeof ex.brief.anchor_scroll_y === 'number') {
+            try {
+              await bridge.send({ type: 'RESTORE_SCROLL', y: ex.brief.anchor_scroll_y });
+            } catch {
+              /* 复位失败不阻断投递，下一岗提取时会重新滚到新卡片 */
+            }
+          }
         } else {
           // 非预期响应（如 CS_ERROR）：该候选本轮不可用（见方法注释——只记会话级）
           sessionProcessedKeys.add(c.job_key);
@@ -1182,6 +1269,10 @@ export class WorkflowOrchestrator {
       const job = briefs[i];
       const hard = matchesHardConstraints(job, config);
       if (!hard.ok) {
+        // 计数口径：这些岗位已经走完「发现 → 提取JD → 截薪资图」，是被真正处理过的，
+        // 必须同时记 processed + skipped。只记 skipped 会让「跳过」反过来超过「已处理」，
+        // 最终报告出现「已处理 20 | 跳过 25」这种说不通的数字。
+        await state.recordProcessed();
         await state.markCommunicated(job.job_key);
         await state.recordSkipped();
         this.recordSkipReason(`硬校验拦截：${hard.reasons.join('；')}`);
@@ -1237,7 +1328,7 @@ export class WorkflowOrchestrator {
     } catch (e) {
       // D1 是 LLM 批量筛选：LLM 连接不稳定时不终止整个任务，只弹友好提示并跳过重筛选的本批，
       // 回到主循环（下一轮重新发现 / 切分区），等 LLM 恢复后自然续跑。
-      if (e instanceof LLMUnavailableError || e instanceof LLMError || e instanceof LLMParseError || e instanceof LLMContractError) {
+      if (this.isLlmClassError(e)) {
         this.emitLlmUnstable(`D1 批量筛选失败：${errMsg(e)}`);
         // 连续失败升级：单次 LLM 抖动问题不大；连续多批都失败意味着 LLM 这会儿基本不可用，
         // 每批 20+ 岗不投就跳过 = 大量漏投。≥3 批时把提示升级为 error 级（红色横幅），
@@ -1255,6 +1346,8 @@ export class WorkflowOrchestrator {
           );
         }
         this.log('D1 LLM 不可用，跳过本批筛选，回到主循环等待恢复');
+        // 熔断期间等一会儿再继续，避免整批岗位被瞬间跳过、页面空转
+        await this.backoffForLlmCircuit();
         return null;
       }
       throw e;
@@ -1324,6 +1417,12 @@ export class WorkflowOrchestrator {
 
       const job = briefs[r.job_index];
       if (!job) {
+        // 计数口径：上面已 recordProcessed，这里必须补 recordSkipped，
+        // 否则「已处理」比「发送+跳过+失败」多出一截，最终报告数字加不拢
+        // （历史问题：显示投了 31 个，实际只送到 9 个，中间差额全来自这类漏记）。
+        this.recordSkipReason('D1 结果索引越界（岗位数据缺失）');
+        await state.recordSkipped();
+        this.emitProgress();
         this.log(`D1 结果 job_index=${r.job_index} 越界或缺失（briefs.length=${briefs.length}），跳过`);
         continue;
       }
@@ -1332,6 +1431,11 @@ export class WorkflowOrchestrator {
       // 重复/错位再次指向本会话已处理或已失败的岗位；且失败集合已持久化，
       // 跨批次/跨 run 都不该再碰它。这里显式拦截，绝不重复 D2 + 发送。
       if (sessionProcessedKeys.has(job.job_key) || state.failedKeys.has(job.job_key)) {
+        // 同上的计数口径：这是"本轮不投"，记 skipped 而非 failed——
+        // 岗位本身没问题，只是这一轮不该再碰（记 failed 会误导用户以为投递出错）。
+        this.recordSkipReason('本会话已处理（防重跳过）');
+        await state.recordSkipped();
+        this.emitProgress();
         this.log(`防重：${job.job_title}（${job.job_key}）本会话已处理/已失败，跳过`);
         continue;
       }
@@ -1427,16 +1531,35 @@ export class WorkflowOrchestrator {
         });
       } catch (e) {
         // 超时 / LLM 不可用 / 导航失败等：跳过该岗，记录失败，尝试回到列表继续下一岗
-        if (e instanceof LLMUnavailableError || e instanceof LLMError || e instanceof LLMParseError || e instanceof LLMContractError) {
+        const isLlm = this.isLlmClassError(e);
+        if (isLlm) {
           this.emitLlmUnstable(`D2 生成开场白失败@${job.job_title}：${errMsg(e)}`);
         }
         await state.recordFailed();
-        // 失败加入会话已处理 + 持久化失败集合（跨 run 生效），避免同一批岗位反复发现、反复超时
         sessionProcessedKeys.add(job.job_key);
-        await state.markFailed(job.job_key);
-        this.log(`单岗异常跳过 ${job.job_title}（${job.job_key}）：${errMsg(e)}`);
+        // ⚠️ 2026-08-30：LLM 类失败**不写**持久化失败集合。
+        // markFailed 是"今日内不再碰这个岗位"的强去重（跨 run / 续跑都生效），
+        // 原本用来治"同一岗位反复失败、D2 被触发 11 次"。但 LLM 抖动是外部故障，
+        // 岗位本身没问题——一旦落成 failedKeys，用户换个好模型点「继续」续跑时，
+        // 这批岗位今天内再也投不出去，等于把"模型抽风"升级成"永久漏投"。
+        // 所以：LLM 类失败只加会话级去重（本轮不再重复试），换模型续跑还能捞回来；
+        // 其它失败（页面卡死 / 发送失败等岗位自身问题）照旧落盘去重。
+        if (isLlm) {
+          if (llmCircuitBreaker.isOpen()) {
+            this.llmShortCircuitedJobs += 1;
+            this.llmSavedMsEstimate += WorkflowOrchestrator.FULL_BACKOFF_MS;
+          }
+          this.log(
+            `单岗 LLM 不可用跳过 ${job.job_title}（${job.job_key}）：${errMsg(e)}（不写持久化失败集合，换模型续跑仍可再投）`,
+          );
+        } else {
+          await state.markFailed(job.job_key);
+          this.log(`单岗异常跳过 ${job.job_title}（${job.job_key}）：${errMsg(e)}`);
+        }
         await this.safeReturnToList();
         this.navigatedThisBatch = true;
+        // 熔断期间等到可探测再继续，避免整批岗位在冷却期内被瞬间刷完
+        if (isLlm) await this.backoffForLlmCircuit();
       }
 
       this.emitProgress();
@@ -1528,6 +1651,10 @@ export class WorkflowOrchestrator {
     this.sentDetails = [];
     this.jobTimingsMs = [];
     this.resetLlmUnstableThrottle();
+    this.llmShortCircuitedJobs = 0;
+    this.llmSavedMsEstimate = 0;
+    // LLM 熔断器跨任务复位：上次任务的跳闸状态不该带到这次（可能已换模型/网络已恢复）
+    llmCircuitBreaker.reset();
     if (prevCommunicated.length > 0) {
       this.log(`沿用上次断点的今日已沟通去重（${prevCommunicated.length} 个岗位）`);
     }
@@ -1834,14 +1961,7 @@ export class WorkflowOrchestrator {
     await this.deps.state.setNode('N11');
     this.log('N11 候选耗尽，先交由 D7 视觉决策切换分区');
 
-    // 0. 先把页面滚回顶部：候选耗尽时列表已滚到底，顶部 tab 栏不在可见视口内，
-    //    纯滚动机械动作（铁律 B1），不做任何业务判断。
-    try {
-      await withTimeout(5000, () => this.deps.bridge.send({ type: 'SCROLL_TO_TOP' }));
-    } catch {
-      /* 滚动失败不阻断：仍尝试截图，由视觉模型尽量从当前画面识别 */
-    }
-
+    // 0. 分区 tab 为固定栏（吸顶），滚动后始终在视口内，无需滚回顶部，直接截图。
     // 1. 截图交给视觉模型决策（代码只负责"把页面拍下来"，不读 DOM、不猜标签名）
     let shot: string;
     try {
@@ -1861,13 +1981,16 @@ export class WorkflowOrchestrator {
         }),
       );
     } catch (e) {
-      // ⚠️ 阶段 11 铁律：D7 是 LLM 视觉决策，「调用失败/超时」= LLM 不可用，
-      // 绝不能转 DOM 硬编码规则兜底（那等于 LLM 失败后返回规则计算的结果）。
-      // 用户明令保留的 DOM 兜底只针对「D7 成功但漏看（found=false）」。
+      // 2026-08-30 改为「只提示、不暂停」：
+      // D7 是 LLM 视觉决策，「调用失败/超时」= LLM 不可用。以前直接抛错冒泡到
+      // handleRunFailure → 任务暂停等用户点「继续」；但用户明确要求 LLM 不稳
+      // 不该打断任务。转为 DOM+D5 兜底（注意：兜底路径里"切哪个分区"仍由 D5
+      // 这个 LLM 节点决定，不是代码硬编码规则，不违反「LLM 失败不许用规则顶替」
+      // 的铁律——那条铁律针对的是"LLM 挂了却返回规则算出来的结论"）。
+      // D5 再失败也不会抛错，只记提示并结束本轮切换。
       this.log(`D7 视觉决策失败/超时：${errMsg(e)}`);
-      throw new LLMUnavailableError(
-        `D7 分区视觉决策失败（${errMsg(e)}）。请检查 LLM 配置/网络后点「继续」。`,
-      );
+      this.emitLlmUnstable(`D7 分区视觉决策失败：${errMsg(e)}`);
+      return this.trySwitchTagByDom(switchedTags);
     }
     this.emitDecision('D7', decision.latencyMs, `found=${decision.data.found} next=${decision.data.next_label ?? 'null'}`);
 
@@ -1913,22 +2036,18 @@ export class WorkflowOrchestrator {
     attempt: number,
     retryMax = 3,
   ): Promise<boolean> {
-    this.log(
-      `D7 建议的「${staleNext}」已在已投集合（视觉分不清选中态），重新滚顶+截图让 D7 再决策（第 ${attempt}/${retryMax} 次）`,
-    );
-    if (attempt >= retryMax) {
-      this.log('D7 连续重试仍只给出已投分区（视觉盲区），转 DOM+D5 兜底（D5 仍由 LLM 决策），不提前终止任务');
-      this.emitReport(
-        'D7 连续多次未识别出新的求职意向分区（视觉模型在本页面读 tab 有盲区），转 DOM+D5 兜底继续尝试。',
+      this.log(
+        `D7 建议的「${staleNext}」已在已投集合（视觉分不清选中态），重新截图让 D7 再决策（第 ${attempt}/${retryMax} 次）`,
       );
-      return this.trySwitchTagByDom(switchedTags);
-    }
-    try {
-      await withTimeout(5000, () => this.deps.bridge.send({ type: 'SCROLL_TO_TOP' }));
-    } catch {
-      /* best-effort */
-    }
-    let shot: string;
+      if (attempt >= retryMax) {
+        this.log('D7 连续重试仍只给出已投分区（视觉盲区），转 DOM+D5 兜底（D5 仍由 LLM 决策），不提前终止任务');
+        this.emitReport(
+          'D7 连续多次未识别出新的求职意向分区（视觉模型在本页面读 tab 有盲区），转 DOM+D5 兜底继续尝试。',
+        );
+        return this.trySwitchTagByDom(switchedTags);
+      }
+      // 分区 tab 为固定栏，滚动后始终可见，无需滚回顶部，直接重新截图。
+      let shot: string;
     try {
       shot = await withTimeout(10000, () => this.deps.captureScreenshot());
     } catch (e) {
@@ -1944,12 +2063,11 @@ export class WorkflowOrchestrator {
         }),
       );
     } catch (e) {
-      // ⚠️ 阶段 11 铁律：D7「调用失败/超时」= LLM 不可用，抛错暂停（可续跑），
-      // 绝不转 DOM 硬编码规则兜底。用户明令保留的 DOM 兜底仅针对「D7 成功但漏看」。
+      // 2026-08-30 改为「只提示、不暂停」：同 trySwitchTag，LLM 不稳不该打断任务。
+      // 转 DOM+D5 兜底（决策仍由 LLM 节点 D5 做，不是代码规则顶替）。
       this.log(`重试 D7 决策失败/超时：${errMsg(e)}`);
-      throw new LLMUnavailableError(
-        `D7 分区视觉决策失败（${errMsg(e)}）。请检查 LLM 配置/网络后点「继续」。`,
-      );
+      this.emitLlmUnstable(`D7 重试分区视觉决策失败：${errMsg(e)}`);
+      return this.trySwitchTagByDom(switchedTags);
     }
     this.emitDecision(
       'D7',
@@ -2247,14 +2365,17 @@ export class WorkflowOrchestrator {
         }),
       );
     } catch (e) {
-      // ⚠️ 阶段 11 铁律：D5 是 LLM 决策，失败绝不能 return false——上层会把 false 当成
-      // 「候选耗尽」提前 state.done() 正常结束任务（用户看到"任务完成"但实际是 LLM 挂了）。
-      // 必须抛错冒泡到 handleRunFailure → 暂停（可读提示 + 可续跑）。
+      // 2026-08-30 改为「只提示、不暂停」：
+      // 以前抛错冒泡到 handleRunFailure → 任务暂停等用户点「继续」。用户要求 LLM
+      // 不稳不再打断任务，故这里只弹提示并置 llmBlockedSwitch 标记后返回 false。
+      // ⚠️ 标记的作用：上层主循环看到 false 会 done 并报「所有分区已投递完毕」，
+      // 那是"真没岗位了"的口径；有这个标记时改报「模型持续不可用而提前结束」，
+      // 避免用户被"任务完成"误导（阶段 11 的老坑：LLM 挂了却显示正常完成）。
       this.log(`D5 决策失败/超时：${errMsg(e)}`);
+      this.emitLlmUnstable(`D5 分区切换决策失败：${errMsg(e)}`);
+      this.llmBlockedSwitch = true;
       if (expanded) await this.tryCollapseMore();
-      throw new LLMUnavailableError(
-        `D5 分区切换决策失败（${errMsg(e)}）。请检查 LLM 配置/网络后点「继续」。`,
-      );
+      return false;
     }
     this.emitDecision('D5', d5.latencyMs, `next=${d5.data.next_tag ?? 'null'}（${d5.data.reason ?? ''}）`);
 
@@ -2417,10 +2538,23 @@ export class WorkflowOrchestrator {
         this.deps.agent.detectAnomaly({ screenshot: shot, signal }),
       );
     } catch (e) {
+      // ⚠️ 唯一例外：D4 风控判定失败**仍然暂停**（2026-08-30 用户明确要求安全优先）。
+      // D1/D2/D5/D7 出错只是"这一岗没投成"，D4 出错是"看不出账号是不是已经被风控"——
+      // 看不出还继续点沟通，可能把滑块/登录失效越捅越严重甚至封号。
+      // 所以在编排器内部就地暂停（不再冒泡到 handleRunFailure），
+      // 同样给出"模型不稳定"的提示文案，用户处理好模型点「继续」即可续跑。
       this.log(`D4 判定失败/超时：${errMsg(e)}`);
-      throw new LLMUnavailableError(
-        `风控判定（D4）失败：${errMsg(e)}。为安全起见已暂停，请检查 LLM 配置/网络后点「继续」。`,
+      this.emitLlmUnstable(`风控判定（D4）失败：${errMsg(e)}`);
+      await this.deps.state.pause('llm_error');
+      this.emitNotify(
+        'error',
+        `🛡️ 风控判定（D4）需要模型可用，当前模型连接不稳定，任务已暂停保护账号安全。${LLM_UNSTABLE_MESSAGE}`,
       );
+      this.emitTaskEnd(
+        'llm_error',
+        '风控判定（D4）失败：看不出账号是否被风控，为安全起见已暂停。请检查 LLM 配置/网络后点「继续」续跑',
+      );
+      return 'pause';
     }
     this.emitDecision('D4', d4.latencyMs, `is_risk=${d4.data.is_risk} type=${d4.data.type} action=${d4.data.action}`);
 
@@ -2491,8 +2625,14 @@ export class WorkflowOrchestrator {
   private emitTaskEnd(reason: TaskEndReason, message: string): void {
     const status = this.deps.state.toTaskRecord().status;
     // 阶段 10：非暂停终态（完成/终止/上限等）才生成最终报告并持久化，供导出；
-    // 暂停（user_paused / anomaly_paused / 达成目标数 target_reached）属「待续跑」，不生成最终报告。
-    const isPauseEnd = reason === 'user_paused' || reason === 'anomaly_paused' || reason === 'target_reached';
+    // 暂停（user_paused / anomaly_paused / 达成目标数 target_reached / llm_error）属
+    // 「待续跑」，不生成最终报告。2026-08-30：llm_error 仅剩 D4 风控路径会用到，
+    // 它同样是暂停可续跑，不该出最终报告。
+    const isPauseEnd =
+      reason === 'user_paused' ||
+      reason === 'anomaly_paused' ||
+      reason === 'target_reached' ||
+      reason === 'llm_error';
     if (!isPauseEnd) {
       this.emitFinalReport();
     }
@@ -2591,6 +2731,12 @@ export class WorkflowOrchestrator {
       skipReasons: this.skipReasons,
       decisionStats,
       jobTimingsMs: this.jobTimingsMs,
+      // 2026-08-30：LLM 熔断统计（跳闸次数 / 快速跳过次数 / 估算省下的等待时长）
+      llmCircuit: {
+        trips: llmCircuitBreaker.snapshot().trips,
+        shortCircuited: llmCircuitBreaker.snapshot().shortCircuited,
+        savedMsEstimate: this.llmSavedMsEstimate,
+      },
     });
     // 推一条提示到报告流，并最终落地到 task_state（GET_STATE 可回传导出）
     this.emitReport(

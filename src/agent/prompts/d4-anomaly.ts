@@ -20,7 +20,7 @@ BOSS 直聘页面底部常驻两个元素，它们【绝对不是】风控，看
 真正的风控只有以下三类形态（出现其一才判 is_risk=true）：
 1. 登录失效类：文案含"请重新登录""登录已过期""账号异常请验证""需要验证身份" → type="login_expired"，action="pause_and_notify"
 2. 验证码类：文案含"请按住滑块""拖动滑块完成验证""安全验证""滑动验证" → type="captcha"，action="pause_and_notify"
-3. 每日限额类：文案含"今日沟通次数已用完""今日已达沟通上限""今日名额已用完" → type="daily_limit"，action="terminate"
+3. 每日限额类：文案含"今日沟通次数已用完""今日已达沟通上限""今日名额已用完""已达到沟通上限""已到沟通上限""明天再来""明日再来"（含 BOSS 真实弹窗「您今天已与150位BOSS沟通，休息一下，明天再来吧~」）→ type="daily_limit"，action="terminate"
 
 如果截图只是正常页面（即使包含上面的「安全提示」H3 或 omnibus-slider 轮播）→ is_risk=false、type="false_alarm"、action="continue"。
 

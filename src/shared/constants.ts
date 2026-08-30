@@ -8,7 +8,7 @@ export const TIMEOUT = {
 
 export const DELAY = { MIN: 200, MAX: 500 } as const; // B8 每步随机等待
 export const BATCH = { MIN: 3, MAX: 5 } as const; // D1 批量 3-5 岗（A4）
-export const ANOMALY_CHECK_EVERY = 10; // N10 每 10 岗预检
+export const ANOMALY_CHECK_EVERY = 5; // N10 每 5 岗预检（2026-08-30 从 10 降到 5：上限/风控弹窗出现后最多 5 岗内发现）
 export const SCREENSHOT_MAX_WIDTH = 1024; // 截图压到 1024 宽（铁律 13）
 export const SCREENSHOT_QUALITY = 70; // JPEG 70（铁律 13）
 /** N1 / N9 列表页（推荐/期望职位主页）。

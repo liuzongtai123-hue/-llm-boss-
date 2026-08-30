@@ -248,9 +248,20 @@ export async function restoreListProgress(
   let scrolls = 0;
   let noGrowth = 0;
   let cardCount = cardCountBefore;
-  let reason: RestoreReason = cardCount >= state.cardCount ? 'already' : 'ok';
 
-  while (cardCount < state.cardCount && scrolls < maxScrolls) {
+  // 目标卡片数 = 保存数量 + 多补约 1.5 屏（15 张）。原因：BOSS 整页重载后列表回到第一屏，
+  // 若只补到 state.cardCount 就停，内容高度恰好只够到保存位置，setScrollY(state.scrollY)
+  // 会被钳制在「当前内容底部」→ 下一轮 N3 的 scrollBy 位移=0、无法触发懒加载 → 发现 0 候选
+  // → 误判"候选耗尽"提前切分区（用户看到「期望职位没刷完就到下一个去了」）。
+  // 多补一屏半，让保存位置下方还有可滚动空间，scrollBy 必能移动、能继续往下扫。
+  const EXTRA_CARDS = 15;
+  const targetCount = state.cardCount + EXTRA_CARDS;
+
+  // 是否已无需滚动：仅当现有卡片 ≥ 目标（保存数 + 余量）才算 already；
+  // 否则即便已有保存数，仍需多滚补余量 → reason 为 ok（确实滚了）。
+  let reason: RestoreReason = cardCount >= targetCount ? 'already' : 'ok';
+
+  while (cardCount < targetCount && scrolls < maxScrolls) {
     if (Date.now() - startedAt > budgetMs) {
       reason = 'budget';
       break;
@@ -281,8 +292,12 @@ export async function restoreListProgress(
     reason = 'budget';
   }
 
-  // 无论是否补齐卡片，都把滚动条复位到离开前的位置，
-  // 这样下一轮 N3 的相对滚动（scrollBy）能接着往下扫，而不是从顶部重扫。
+  // 把滚动条精确复位到「保存的筛选位置」（筛选到哪页面就停在哪，下轮 N3 接着往下扫，
+  // 绝不回顶部重扫——这是"筛选到哪页面滑动到哪"的核心语义）。
+  // 上面多补的 15 张卡片让内容高度延伸到保存位置之下，因此 setScrollY(state.scrollY)
+  // 不会被钳制在底部，保存位置下方始终有可滚动空间 → 下一轮 scrollBy 必能移动、
+  // 触发 BOSS 懒加载继续往下扫。若真到底了（补不进来，reason=no_growth），
+  // setScrollY 内部会钳制到真实底部——此时该分区确已扫完，N3 返回 0 候选、切分区是正确行为。
   setScrollY(state.scrollY);
   if (opts.clearAfter !== false) clearListProgress();
 

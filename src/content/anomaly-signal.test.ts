@@ -109,6 +109,27 @@ describe('真异常能被预检出来', () => {
     expect(precheckAnomaly()).toBe('daily_limit_reached');
   });
 
+  it('BOSS 真实弹窗「您已达到沟通上限」→ daily_limit_reached（2026-08-30 回归）', () => {
+    document.body.innerHTML = `
+      <div class="dialog">
+        <div class="dialog-title">您已达到沟通上限</div>
+        <div class="dialog-content">您今天已与150位BOSS沟通，休息一下，明天再来吧~</div>
+        <button>好</button>
+      </div>${NORMAL_PAGE}`;
+    expect(precheckAnomaly()).toBe('daily_limit_reached');
+  });
+
+  it('BOSS 真实弹窗正文「您今天已与150位BOSS沟通，休息一下，明天再来吧~」→ daily_limit_reached（命中"明天再来"）', () => {
+    document.body.innerHTML = `
+      <div class="toast">您今天已与150位BOSS沟通，休息一下，明天再来吧~</div>${NORMAL_PAGE}`;
+    expect(precheckAnomaly()).toBe('daily_limit_reached');
+  });
+
+  it('正常列表页（含底部安全提示）不误报 daily_limit', () => {
+    document.body.innerHTML = NORMAL_PAGE;
+    expect(precheckAnomaly()).toBeNull();
+  });
+
   it('命中时给出取证片段，供 D4 判定', () => {
     document.body.innerHTML = '<div class="toast">系统提示：请按住滑块完成校验</div>';
     const d = precheckAnomalyDetail();

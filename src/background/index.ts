@@ -114,15 +114,22 @@ async function handleRunFailure(e: unknown, orchestrator?: WorkflowOrchestrator 
     (e instanceof Error &&
       /LLM|模型|API Key|Base URL|超时|预算|重试|JSON 解析|合约|频率限制|限流|配额|429|rate limit|quota/i.test(e.message));
 
-  // 给用户的「可读」提示：网络类错误单独加引导，避免只甩底层 Failed to fetch
+  // 给用户的「可读」提示：网络类错误单独加引导，避免只甩底层 Failed to fetch。
+  // ⚠️ 2026-08-30 修订：侧边栏会拼上「任务已结束 · 」前缀，所以正文里不再写"已结束"，
+  // 否则会出现"任务已结束 · 任务已结束 …"的重复；动作按钮也从「继续」改回「开始」，
+  // 因为本轮以 done 收尾，没有暂停态可续。
   const netHint = /Failed to fetch|无法连接|网络|network|ECONN|ENOTFOUND/i.test(msg)
-    ? '（可能网络已断开或未授予该域名权限，恢复后点「继续」即可续跑）'
+    ? '（可能网络已断开或未授予该域名权限，恢复后再点「开始」即可续投）'
     : '';
-  // LLM 连接不稳定：用友好提示替代「LLM 在 3 次重试后仍不可用」的硬结束措辞，
-  // 引导用户稍候或换模型后续跑，而非只抛技术报错。
+  // 2026-08-30 口径变更：LLM 连接不稳定**不再暂停任务**（用户明确要求）。
+  // D1/D2/D5/D7 的 LLM 失败已在编排器内部就地处理（提示 + 跳过 + 继续跑），
+  // 能冒泡到这里的只剩极少数未覆盖路径；对这些也一视同仁：
+  // 给足提示、把任务正常收尾（done），用户想继续就再点一次「开始」，
+  // 不再丢一个需要手动点「继续」的暂停态给用户。
+  // 唯一例外是 D4 风控判定失败——它在编排器内部自己 pause，走不到这里。
   const human =
     (isLLMError
-      ? 'LLM 连接不稳定，任务已暂停（请稍作等待或更换更通畅的模型，如豆包 doubao-seed-2-1-turbo / 通义 qwen-vl-plus，后点「继续」续跑）'
+      ? '模型暂时连不上，本轮没投完。请稍等或换个通畅的模型（如豆包 doubao-seed-2-1-turbo / 通义 qwen-vl-plus），再点「开始」可继续投，已发过的不会重复'
       : '任务异常终止') +
     `：${msg}${netHint}`;
 
@@ -131,7 +138,7 @@ async function handleRunFailure(e: unknown, orchestrator?: WorkflowOrchestrator 
       // 同步编排器自身的内存状态机（含持久化 checkpoint），保证 UI 后续
       // 「继续 / 开始 / 终止」判断与真实状态一致。
       if (isLLMError) {
-        await orchestrator.state.pause('llm_error');
+        await orchestrator.state.done();
       } else {
         await orchestrator.state.terminate();
       }
@@ -141,7 +148,7 @@ async function handleRunFailure(e: unknown, orchestrator?: WorkflowOrchestrator 
       const st = await loadPersistedState();
       if (st && (st.status === 'running' || st.status === 'paused')) {
         if (isLLMError) {
-          await st.pause('llm_error');
+          await st.done();
         } else {
           await st.terminate();
         }
@@ -151,10 +158,10 @@ async function handleRunFailure(e: unknown, orchestrator?: WorkflowOrchestrator 
   } catch {
     /* 持久化清理失败不阻塞报告 */
   }
-  // 红色通知（Side Panel / Popup 顶部横幅），明确告诉用户任务因何暂停/终止、下一步怎么做
+  // 通知（Side Panel / Popup 顶部横幅）：LLM 类用 warn（可恢复，别吓人），其它用 error
   pushUiEvent({
     type: 'NOTIFY',
-    level: 'error',
+    level: isLLMError ? 'warn' : 'error',
     message: human,
     at: Date.now(),
   });
@@ -165,8 +172,8 @@ async function handleRunFailure(e: unknown, orchestrator?: WorkflowOrchestrator 
   // 任务结束事件：异常路径。让 UI 明确知道「为什么结束」。
   pushUiEvent({
     type: 'TASK_END',
-    status: isLLMError ? 'paused' : 'terminated',
-    reason: isLLMError ? 'llm_error' : 'exception',
+    status: isLLMError ? 'done' : 'terminated',
+    reason: isLLMError ? 'llm_blocked' : 'exception',
     message: human,
     at: Date.now(),
   });
@@ -351,14 +358,7 @@ async function testSectionSwitchProbe(): Promise<{ ok: boolean; message: string;
   const bridge = activeBridge ?? new ChromeContentScriptBridge(queryActiveBossTabId);
   step(`BOSS 标签：✅ 已定位（tabId=${tabId}）`);
 
-  // 3) 滚顶：让顶部分区 tab 栏进入 captureVisibleTab 的可见视口
-  try {
-    await withStepTimeout(STEP_MS, '滚顶', bridge.send({ type: 'SCROLL_TO_TOP' }));
-    step('① 滚顶：✅ 已滚回页面顶部（顶部 tab 栏应已进入视口）');
-  } catch (e) {
-    step(`① 滚顶：❌ 失败（${errMsg(e)}）`);
-  }
-
+  // 3) 分区 tab 为固定栏（吸顶），滚动后始终在视口内，无需滚回顶部，直接截图
   // 4) 真实截图
   let shot: string | null = null;
   try {

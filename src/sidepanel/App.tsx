@@ -75,6 +75,8 @@ const END_REASON_BADGE: Record<string, { icon: string; cls: string }> = {
   anomaly_paused: { icon: '⚠️', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   anomaly_terminated: { icon: '⛔', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
   llm_error: { icon: '🤖', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+  // 2026-08-30：模型持续不可用导致提前结束（done 态，不是暂停），换模型后可再点开始续跑
+  llm_blocked: { icon: '🤖', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   exception: { icon: '💥', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
   completed: { icon: '✅', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
 };

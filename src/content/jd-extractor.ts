@@ -16,7 +16,7 @@
 //   - 全部只读，不写 DOM
 // ============================================================================
 import { SEL, SEL_EXT } from './selectors';
-import { queryOne, readText, readJDText, scrollOnce } from './dom-utils';
+import { queryOne, readText, readJDText, scrollOnce, ensureVisible } from './dom-utils';
 import { clickWithPointerEvents } from './event-utils';
 import type { JobBrief } from '../shared/types';
 import { hashJobKey, jdFingerprint, sleep } from '../shared/utils';
@@ -83,8 +83,15 @@ function findJobCardByUrl(url: string): HTMLElement | null {
   return null;
 }
 
-/** 等待右侧面板加载出岗位名（轮询，不依赖 MutationObserver） */
-function waitForDetailPanel(timeoutMs = 3000): Promise<boolean> {
+/**
+ * 等待右侧面板加载出目标岗位标题（轮询，不依赖 MutationObserver）。
+ * @param expectedTitle 目标岗位标题（点击卡片前从卡片上读到的期望值）。
+ *   2026-08-30 修复：必须等到右侧面板标题 == expectedTitle 才算切换完成。
+ *   旧判定只看"标题存在"——BOSS 面板是异步渲染，点击卡片后旧岗位标题还挂着就
+ *   立即返回，随后薪资截图全部截到批次里第一个岗位的薪资（多个岗位被识别成
+ *   同一个数，如都是"150-200元/天"）。不传 expectedTitle 时保持旧语义（兼容兜底）。
+ */
+function waitForDetailPanel(timeoutMs = 3000, expectedTitle?: string): Promise<boolean> {
   return new Promise((resolve) => {
     const start = Date.now();
     const check = () => {
@@ -93,7 +100,10 @@ function waitForDetailPanel(timeoutMs = 3000): Promise<boolean> {
         return;
       }
       const title = readText(queryOne(SEL_EXT.jobTitle));
-      if (title && looksLikeDetailPage()) {
+      const titleOk = expectedTitle
+        ? title.trim() === expectedTitle.trim()
+        : title !== '';
+      if (looksLikeDetailPage() && titleOk) {
         resolve(true);
         return;
       }
@@ -132,9 +142,22 @@ export async function openJobDetailByUrl(
   }
 
   if (!card) return false;
+
+  // 让「正在处理的这个岗位」出现在屏幕上：卡片已可见则一动不动，不可见才滚最小距离。
+  // 这就是「筛到哪个岗位，页面就停在哪个岗位」的落点（2026-08-30）。
+  ensureVisible(card, 'nearest');
+  // BOSS 是虚拟列表，滚动后卡片可能重排；等一拍再点，避免点到相邻卡片
+  await sleep(120);
+
+  // 2026-08-30 修复：点卡片前先读卡片标题作为期望值，点击后右侧面板必须显示
+  // 同名标题才算真正切换完成。否则 BOSS 面板异步渲染，旧岗位标题还挂着就返回，
+  // 薪资截图会全部截到批次里第一个岗位的薪资（多个岗位被误识别成同一个数）。
+  const titleEl = card.querySelector<HTMLElement>(SEL_EXT.jobLink);
+  const expectedTitle = (titleEl ? readText(titleEl) : readText(card)).trim();
+
   clickWithPointerEvents(card);
-  // 等待右侧面板切换，最多 3s
-  return waitForDetailPanel(3000);
+  // 等待右侧面板切换（标题必须变成目标岗位），最多 3s
+  return waitForDetailPanel(3000, expectedTitle);
 }
 
 /** 从当前页面右侧详情面板提取 JobBrief。
@@ -212,18 +235,20 @@ export async function extractJobBriefAsync(url: string, index: number): Promise<
   // 点击本身幂等，重复点同一卡片不会破坏状态；不点击则可能仍在上一岗位的详情。
   await openJobDetailByUrl(url);
 
-  // 滚动薪资元素到视口中央，让 SW 截图能拍到渲染后的真实薪资（BOSS 字体编码反爬）
+  // 页面锚点 = 卡片所在位置，也就是用户视角里「正在看这个岗位」的位置。
+  // 下面若为了拍清薪资而临时把页面滚走，SW 截完图会按这个值把页面复位，
+  // 不会像旧实现那样把页面一路拉回顶部、丢掉列表发现进度（2026-08-30）。
+  const anchorY = window.scrollY ?? 0;
+
+  // 薪资：只在它不在视口内时才滚（最小距离），已可见则页面一动不动。
+  // 旧实现用 block:'center' 无条件居中，等于每次提取都把页面拉回顶部。
   let salaryRect: JobBrief['salary_rect'] | undefined;
   const salaryEl =
     queryOne<HTMLElement>(SEL_EXT.jobDetailSalary) ||
     queryOne<HTMLElement>(SEL_EXT.jobSalary);
   if (salaryEl) {
-    try {
-      salaryEl.scrollIntoView({ block: 'center' });
-    } catch {
-      /* ignore */
-    }
-    await sleep(250); // 等滚动渲染稳定
+    const moved = ensureVisible(salaryEl, 'nearest');
+    if (moved.scrolled) await sleep(250); // 只有真滚动了才等渲染稳定，省下无谓等待
     const r = salaryEl.getBoundingClientRect();
     if (r && r.width > 0 && r.height > 0) {
       salaryRect = {
@@ -238,6 +263,8 @@ export async function extractJobBriefAsync(url: string, index: number): Promise<
   }
 
   const brief = extractJobBrief(url, index, salaryRect);
+  // 供 SW 在薪资截图后复位页面到本岗卡片位置
+  brief.anchor_scroll_y = anchorY;
   // 在右侧面板仍停在本岗时，提前读出「查看更多信息」的安全 URL（含 securityId）。
   // 这样 N7 发送时不必再依赖发送时刻的右侧面板状态，避免同一批次内多个岗位复用
   // 最后一个岗位的 URL，导致所有消息发到同一个聊天会话。

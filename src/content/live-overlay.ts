@@ -45,6 +45,7 @@ const END_REASON_LABEL: Record<string, string> = {
   user_terminated: '用户已终止',
   anomaly_terminated: '风控终止',
   llm_error: 'LLM 异常',
+  llm_blocked: '模型不可用，任务暂停投递',
   exception: '任务异常',
   completed: '任务完成',
 };
@@ -210,6 +211,9 @@ function chipCss(status: StepProgressStatus): string {
     base.push('color:#7ee0a6', 'background:rgba(46,160,87,0.16)', 'border-color:rgba(46,160,87,0.5)');
   } else if (status === 'running') {
     base.push('color:#fff', 'background:rgba(56,118,245,0.22)', 'border-color:rgba(56,118,245,0.85)');
+  } else if (status === 'waiting') {
+    // LLM 熔断：这一步卡在等模型恢复（琥珀色，提示而非报错——任务仍在运行）
+    base.push('color:#f5c451', 'background:rgba(224,160,32,0.18)', 'border-color:rgba(224,160,32,0.7)');
   } else {
     base.push('color:#8a909c', 'background:rgba(255,255,255,0.04)', 'border-color:#33363f');
   }

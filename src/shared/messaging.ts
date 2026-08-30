@@ -8,7 +8,11 @@ import type { FilterSignal, BossFilterConfig } from '../content/boss-filter';
 import type { DiscoverResult } from '../content/job-discoverer';
 
 /* ---------- 实时进度（7 步投递流水线） ---------- */
-export type StepProgressStatus = 'pending' | 'running' | 'done' | 'task_done';
+/**
+ * 2026-08-30 新增 'waiting'：LLM 熔断期间的「等待模型恢复」态。
+ * 与 pending（还没轮到）区分开——这一步是卡住了在等模型，不是没开始。
+ */
+export type StepProgressStatus = 'pending' | 'running' | 'done' | 'task_done' | 'waiting';
 
 /** 单步进度载荷：编排器在每个投递步骤 emit，侧边栏 / BOSS 页面共用同一形状 */
 export interface StepProgressPayload {
@@ -59,6 +63,12 @@ export type CSCommand =
   | { type: 'RETURN_TO_LIST'; url?: string }
   /** 整页返回列表后恢复发现进度：按离开前保存的卡片数重新滚动并复位滚动条 */
   | { type: 'RESTORE_LIST_PROGRESS' }
+  /**
+   * 把页面滚动条复位到指定位置（纯滚动，无业务语义）。
+   * 用于薪资截图完成后把页面拉回「本岗位卡片所在位置」，
+   * 避免页面停在顶部、与正在处理的岗位脱节（2026-08-30）。
+   */
+  | { type: 'RESTORE_SCROLL'; y: number }
   /** 获取当前页面可用的岗位分区/子分类标签（推荐职位、期望职位及其子类） */
   | { type: 'LIST_JOB_SECTIONS' }
   /** 探测当前是否已在「就绪的列表页」（jobListContainer 存在且已渲染岗位卡片） */
@@ -106,6 +116,8 @@ export type CSResult =
   | { type: 'SCROLLED'; grew: boolean; cardsAfter: number; atBottom: boolean; waitedMs: number }
   /** SCROLL_TO_TOP 执行结果（纯滚动，无业务语义） */
   | { type: 'SCROLLED_TOP' }
+  /** RESTORE_SCROLL 执行结果：复位后的实际滚动位置 */
+  | { type: 'SCROLL_RESTORED'; y: number }
   | { type: 'FILTERS_APPLIED'; signals: FilterSignal[] }
   | {
       type: 'JOBS_DISCOVERED';
@@ -283,7 +295,8 @@ export type TaskEndReason =
   | 'user_terminated' // 用户主动终止
   | 'anomaly_paused' // 风控疑似（出现滑块等）→ 暂停
   | 'anomaly_terminated' // 风控确认 → 终止
-  | 'llm_error' // LLM 持续调用失败（不可恢复）→ 暂停/终止
+  | 'llm_error' // LLM 持续调用失败 → 仅 D4 风控路径暂停（其余节点已改为只提示不暂停）
+  | 'llm_blocked' // LLM 持续不可用导致分区切换不了，任务提前结束（done，非暂停，可再次开始续跑）
   | 'exception' // 任务异常（未分类错误）
   | 'completed'; // 任务正常结束（流程走完）
 

@@ -10,6 +10,9 @@ export default defineConfig({
     // 默认 5000ms 会压线偶发超时；放宽到 15s 让全量测试集稳定常绿。
     testTimeout: 15000,
     include: ['src/**/*.test.ts'],
+    // 每个测试文件前复位全局 LLM 熔断器，避免"故意失败"的用例把单例打到跳闸态后
+    // 污染后续文件的调用（详见 src/test/setup.ts 注释）。
+    setupFiles: ['./src/test/setup.ts'],
     // 覆盖率（阶段 12 验收：>60%）。排除测试文件自身与浏览器扩展入口（SW/CS/UI 由集成测试覆盖）。
     coverage: {
       provider: 'v8',

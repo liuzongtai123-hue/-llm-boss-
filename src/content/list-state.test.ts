@@ -32,18 +32,43 @@ import { scrollOnce } from './dom-utils';
 const scrollOnceMock = scrollOnce as unknown as ReturnType<typeof vi.fn>;
 
 /* 让 jsdom 的 window.scrollY 可写、scrollTo 可追踪，便于断言滚动复位。
- * 同时把 document 高度撑大，避免 setScrollY 的 maxY 被 clamp 到 0。 */
+ * 同时把 document 高度撑大，避免 setScrollY 的 maxY 被 clamp 到 0。
+ *
+ * ⚠️ 2026-08-30 加固：原来这里用 try/catch 静默吞掉 defineProperty 的失败。
+ * 一旦覆盖 scrollHeight 失败，docHeight() 就返回 0 → setScrollY 把 maxY 算成 0
+ * → 滚动条复位到 0 → 断言挂掉，而且报错只显示「expected 100, received 0」，
+ * 完全看不出是测试夹具没装好。机器满载并发跑批时偶发失败就是这么来的。
+ * 现在：装不上直接抛错点名根因；并且 documentElement 和 body 一并撑高
+ * （docHeight() 取两者最大值，只撑一个不稳）。 */
 function installScrollMock() {
   Object.defineProperty(window, 'scrollY', { value: 0, writable: true, configurable: true });
-  try {
-    Object.defineProperty(document.documentElement, 'scrollHeight', {
-      value: 100000,
-      configurable: true,
-      writable: true,
-    });
-  } catch {
-    /* 某些 jsdom 版本 scrollHeight 不可覆盖，回退到 style.height 已设过 */
+  // innerHeight 也必须钉死：setScrollY 用 docHeight() - innerHeight 算 maxY，
+  // 若沿用 jsdom 的环境默认值，换个 jsdom 版本就会算出完全不同的 maxY。
+  Object.defineProperty(window, 'innerHeight', { value: 768, configurable: true, writable: true });
+
+  const TALL = 100000;
+  for (const el of [document.documentElement, document.body]) {
+    const label = el === document.body ? 'document.body' : 'document.documentElement';
+    try {
+      Object.defineProperty(el, 'scrollHeight', {
+        value: TALL,
+        configurable: true,
+        writable: true,
+      });
+    } catch (e) {
+      throw new Error(
+        `测试夹具安装失败：无法覆盖 ${label}.scrollHeight（${(e as Error)?.message ?? e}）。` +
+          `文档高度撑不起来，setScrollY 会把 maxY 算成 0，滚动复位断言必然失败。`,
+      );
+    }
+    if (el.scrollHeight !== TALL) {
+      throw new Error(
+        `测试夹具安装失败：${label}.scrollHeight 期望 ${TALL}，实际 ${el.scrollHeight}。` +
+          `文档高度没撑起来，滚动复位断言不可信。`,
+      );
+    }
   }
+
   let scrolledTo = 0;
   Object.defineProperty(window, 'scrollTo', {
     value: (arg: { top?: number }) => {
@@ -198,8 +223,8 @@ describe('restoreListProgress · 离开前保存、返回后恢复', () => {
     expect(readListProgress()).toBeNull();
   });
 
-  it('当前卡片数已达目标 → reason=already，只复位滚动条', async () => {
-    makeListPage(5); // 已有 5 张，目标也是 5
+  it('当前卡片数已达目标（含余量）→ reason=already，只复位滚动条', async () => {
+    makeListPage(20); // 已有 20 张 ≥ 保存 5 + 余量 15，无需再滚
     (window as any).scrollY = 0;
     const state: ListProgressState = {
       url: location.href,
@@ -210,19 +235,19 @@ describe('restoreListProgress · 离开前保存、返回后恢复', () => {
     const r = await restoreListProgress({ state, minDelayMs: 0, maxDelayMs: 0 });
     expect(r.restored).toBe(true);
     expect(r.reason).toBe('already');
-    expect(r.cardCount).toBe(5);
+    expect(r.cardCount).toBe(20);
     expect(r.targetCardCount).toBe(5);
     // 滚动条应被复位到离开前的 100px
     expect(scrollTracker.get()).toBe(100);
   });
 
-  it('需要滚动补齐：scrollOnce 每次新增卡片，直到目标数 → reason=ok', async () => {
+  it('需要滚动补齐：scrollOnce 每次新增卡片，直到「保存数+余量」→ reason=ok', async () => {
     makeListPage(2); // 当前只有 2 张
     (window as any).scrollY = 0;
     const state: ListProgressState = {
       url: location.href,
       scrollY: 800,
-      cardCount: 5, // 目标 5 张
+      cardCount: 5, // 保存时 5 张
       savedAt: Date.now(),
     };
 
@@ -245,13 +270,15 @@ describe('restoreListProgress · 离开前保存、返回后恢复', () => {
       };
     });
 
-    const r = await restoreListProgress({ state, minDelayMs: 0, maxDelayMs: 0, maxScrolls: 10 });
+    const r = await restoreListProgress({ state, minDelayMs: 0, maxDelayMs: 0, maxScrolls: 20 });
     expect(r.restored).toBe(true);
     expect(r.reason).toBe('ok');
-    expect(r.cardCount).toBe(5); // 补齐到 5
+    // 新契约：不止补到保存的 5 张，而是补到 5+15=20（含可滚动余量），
+    // 保证下一轮 N3 的 scrollBy 在保存位置下方仍有空间可移动、能触发懒加载。
+    expect(r.cardCount).toBe(20);
     expect(r.targetCardCount).toBe(5);
-    expect(r.scrolls).toBe(3); // 2 → 3 → 4 → 5，共滚动 3 次
-    expect(scrollTracker.get()).toBe(800); // 滚动条复位到离开前的位置
+    expect(r.scrolls).toBe(18); // 2 → 3 → ... → 20，共滚动 18 次
+    expect(scrollTracker.get()).toBe(800); // 滚动条精确复位到离开前的位置（余量保证不被钳制在底部）
     // 恢复完成后应清除 sessionStorage
     expect(readListProgress()).toBeNull();
   });

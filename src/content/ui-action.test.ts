@@ -3,7 +3,7 @@
 // ui-action.test.ts —— D6 页面操作执行层单测（jsdom）
 // ============================================================================
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { snapshotClickableElements, clickByText, hoverByText } from './ui-action';
+import { snapshotClickableElements, clickByText, hoverByText, dismissQuotaPopup } from './ui-action';
 // 用于断言「更多」下拉分区项走 el.click() 而非完整 Pointer 序列
 import * as eventUtils from './event-utils';
 
@@ -236,5 +236,70 @@ describe('hoverByText', () => {
     const r = clickByText('确定');
     expect(r.ok).toBe(true);
     expect(overSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('dismissQuotaPopup', () => {
+  it('检测到「沟通机会」配额提醒弹窗并点击「好」关闭', () => {
+    setupBody(`
+      <div class="boss-dialog">
+        <div class="boss-dialog-title">温馨提示</div>
+        <div class="boss-dialog-content">您今天已与120位BOSS沟通，还剩30次沟通机会哦</div>
+        <button id="ok-btn">好</button>
+      </div>
+    `);
+    const okBtn = document.getElementById('ok-btn')!;
+    const clickSpy = vi.fn();
+    okBtn.addEventListener('click', clickSpy);
+    const r = dismissQuotaPopup();
+    expect(r).toBe(true);
+    expect(clickSpy).toHaveBeenCalled();
+  });
+
+  it('页面无「沟通机会」文案 → 返回 false 不动作', () => {
+    setupBody(`<div class="boss-dialog"><button>好</button></div>`);
+    const r = dismissQuotaPopup();
+    expect(r).toBe(false);
+  });
+
+  it('其他弹窗（无「沟通机会」文案，如登录失效）→ 不误关', () => {
+    setupBody(`
+      <div class="boss-dialog">
+        <div class="boss-dialog-content">登录已失效，请重新登录</div>
+        <button id="login-btn">去登录</button>
+      </div>
+    `);
+    const loginBtn = document.getElementById('login-btn')!;
+    const clickSpy = vi.fn();
+    loginBtn.addEventListener('click', clickSpy);
+    const r = dismissQuotaPopup();
+    expect(r).toBe(false);
+    expect(clickSpy).not.toHaveBeenCalled();
+  });
+
+  it('弹窗正文含「沟通机会」但没有关闭按钮 → 返回 false 不动作', () => {
+    setupBody(`
+      <div class="boss-dialog">
+        <div class="boss-dialog-content">还剩30次沟通机会哦</div>
+      </div>
+    `);
+    const r = dismissQuotaPopup();
+    expect(r).toBe(false);
+  });
+
+  it('正文整句（含"沟通机会"）不会被误当成关闭按钮', () => {
+    setupBody(`
+      <div class="boss-dialog">
+        <div class="boss-dialog-content">还剩30次沟通机会哦</div>
+        <button id="ok-btn">确定</button>
+      </div>
+    `);
+    const okBtn = document.getElementById('ok-btn')!;
+    const clickSpy = vi.fn();
+    okBtn.addEventListener('click', clickSpy);
+    const r = dismissQuotaPopup();
+    expect(r).toBe(true);
+    // 只点了「确定」，正文 div 没被点
+    expect(clickSpy).toHaveBeenCalledTimes(1);
   });
 });

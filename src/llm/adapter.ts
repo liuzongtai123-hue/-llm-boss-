@@ -16,6 +16,7 @@
 // 类型
 // ---------------------------------------------------------------------------
 import { clampMaxTokens } from './model-caps';
+import { llmCircuitBreaker, type LlmCircuitBreaker } from './circuit-breaker';
 import { errMsg } from '../shared/utils';
 // 旧版曾使用 ping-assets.ts 的静态 PNG 探针，但智谱 OpenAI 兼容 vision 端点
 // 对 `data:image/png;base64,...` 解析时偶发 400 拒。现改用运行时 OffscreenCanvas
@@ -54,6 +55,11 @@ export interface GenerateOpts {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  /**
+   * 绕过 LLM 熔断，强制真实调用（默认 false）。仅供 ping / 配置页「测试连接」使用：
+   * 它们承担"模型恢复了没"的探测职责，被熔断拦掉就等于永远探测不到恢复。
+   */
+  skipBreaker?: boolean;
 }
 
 export interface ResolvedOpts {
@@ -130,6 +136,14 @@ export interface RetryOptions {
   budgetMs?: number;
   delays?: number[];
   signal?: AbortSignal;
+  /**
+   * 绕过熔断器，强制真实调用一次（默认 false）。
+   * 只有 ping / 配置页「测试连接」用——它们是"模型恢复了没"的探测器，
+   * 被熔断拦掉就永远探测不到恢复。业务节点（D1/D2/D5/D7）一律走熔断。
+   */
+  skipBreaker?: boolean;
+  /** 注入熔断器（单测用）；缺省用全局单例 llmCircuitBreaker */
+  breaker?: Pick<LlmCircuitBreaker, 'tryAcquire' | 'recordSuccess' | 'recordFailure' | 'msUntilProbe' | 'state'>;
 }
 
 /** 可中断的 sleep：signal 触发中止时立即抛 LLMUnavailableError，避免退避等待期间无法取消 */
@@ -162,40 +176,70 @@ export async function callWithRetry<T>(fn: () => Promise<T>, opts: RetryOptions 
   let lastErr: unknown;
   const defaultDelays = opts.delays ?? DEFAULT_DELAYS;
   const defaultBudget = opts.budgetMs ?? DEFAULT_BUDGET;
+  const breaker = opts.breaker ?? llmCircuitBreaker;
 
-  for (let attempt = 0; attempt <= defaultDelays.length; attempt++) {
-    if (opts.signal?.aborted) {
-      throw new LLMUnavailableError('调用已被取消');
-    }
-    try {
-      return await fn();
-    } catch (e) {
-      lastErr = e;
-      // 不可恢复（错 Key / 坏 URL / 坏请求）→ 立刻抛，不重试
-      if (isUnrecoverable(e)) throw e;
-      // 429 限流：切换长退避 + 大预算，给服务商 QPS 恢复时间
-      const isRateLimited = e instanceof LLMError && e.status === 429;
-      const delays = isRateLimited ? RATE_LIMIT_DELAYS : defaultDelays;
-      const budget = isRateLimited ? RATE_LIMIT_BUDGET : defaultBudget;
-      // 已用完所有重试机会
-      if (attempt === delays.length) break;
-      // 退避 + 随机抖动（±30%），避免多岗位并发重试在同一时刻撞车、互相加剧限流
-      let delay = delays[attempt];
-      delay = Math.round(delay * (0.7 + Math.random() * 0.6));
-      const elapsed = Date.now() - start;
-      if (elapsed + delay > budget) {
-        throw new LLMUnavailableError(
-          `LLM 重试预算耗尽（已用 ${elapsed}ms / 上限 ${budget}ms），最后错误：${describe(e)}`,
-        );
-      }
-      // 可恢复错误（断网 / 超时 / 5xx / 429）→ 退避后重试
-      console.warn(
-        `[BOSS LLM] 第 ${attempt + 1} 次调用失败${isRateLimited ? '（429 限流，启用长退避）' : ''}，${delay}ms 后重试（剩余预算 ${budget - elapsed}ms）`,
-      );
-      await sleep(delay, opts.signal);
-    }
+  // ---- 2026-08-30 熔断前置检查 ----
+  // 模型已被判定"这会儿不可用"时，不再打网络、不再退避 sleep，直接快速失败。
+  // 这是本轮性能优化的关键：模型挂掉时每个岗位原本要白等 17s（429 场景 35s），
+  // 跳闸期间降到 0ms，任务立刻跳过该岗继续跑，而不是原地空转。
+  // skipBreaker（ping / 测试连接）不做短路判断，但仍照常上报成功/失败。
+  if (breaker && !opts.skipBreaker && !breaker.tryAcquire()) {
+    breaker.recordFailure({ shortCircuited: true });
+    const left = Math.ceil(breaker.msUntilProbe() / 1000);
+    throw new LLMUnavailableError(
+      `LLM 熔断中（模型连续不可用，${left}s 后自动重试一次）。本岗先跳过，任务继续跑，不需要手动点「继续」`,
+    );
   }
-  throw new LLMUnavailableError(`LLM 在 ${defaultDelays.length} 次重试后仍不可用`);
+
+  try {
+    for (let attempt = 0; attempt <= defaultDelays.length; attempt++) {
+      if (opts.signal?.aborted) {
+        throw new LLMUnavailableError('调用已被取消');
+      }
+      try {
+        const value = await fn();
+        breaker?.recordSuccess();
+        return value;
+      } catch (e) {
+        lastErr = e;
+        // 不可恢复（错 Key / 坏 URL / 坏请求）→ 立刻抛，不重试。
+        // 也不计入熔断：这是配置问题不是模型抖动，用户改完配置应立即生效。
+        if (isUnrecoverable(e)) throw e;
+        // 429 限流：切换长退避 + 大预算，给服务商 QPS 恢复时间
+        const isRateLimited = e instanceof LLMError && e.status === 429;
+        const delays = isRateLimited ? RATE_LIMIT_DELAYS : defaultDelays;
+        const budget = isRateLimited ? RATE_LIMIT_BUDGET : defaultBudget;
+        // 已用完所有重试机会
+        if (attempt === delays.length) break;
+        // 退避 + 随机抖动（±30%），避免多岗位并发重试在同一时刻撞车、互相加剧限流
+        let delay = delays[attempt];
+        delay = Math.round(delay * (0.7 + Math.random() * 0.6));
+        const elapsed = Date.now() - start;
+        if (elapsed + delay > budget) {
+          throw new LLMUnavailableError(
+            `LLM 重试预算耗尽（已用 ${elapsed}ms / 上限 ${budget}ms），最后错误：${describe(e)}`,
+          );
+        }
+        // 可恢复错误（断网 / 超时 / 5xx / 429）→ 退避后重试
+        console.warn(
+          `[BOSS LLM] 第 ${attempt + 1} 次调用失败${isRateLimited ? '（429 限流，启用长退避）' : ''}，${delay}ms 后重试（剩余预算 ${budget - elapsed}ms）`,
+        );
+        await sleep(delay, opts.signal);
+      }
+    }
+  } catch (e) {
+    // 整段重试走完仍然失败 → 计入熔断（取消/不可恢复错误不计，避免误跳闸）
+    const cancelled = e instanceof Error && e.message === '调用已被取消';
+    if (breaker && !cancelled && !isUnrecoverable(e)) {
+      breaker.recordFailure();
+    }
+    throw e;
+  }
+  // 重试机会用尽
+  if (breaker) breaker.recordFailure();
+  throw new LLMUnavailableError(
+    `LLM 在 ${defaultDelays.length} 次重试后仍不可用${lastErr ? `，最后错误：${describe(lastErr)}` : ''}`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -453,8 +497,9 @@ export abstract class BaseProvider implements LLMAdapter {
   async generate(messages: ChatMessage[], opts?: GenerateOpts): Promise<string> {
     this.precheck();
     const o = this.resolveOpts(opts);
-    const resp = await callWithRetry(() =>
-      this.httpPost(this.endpoint(), this.headers(), this.buildBody(messages, o)),
+    const resp = await callWithRetry(
+      () => this.httpPost(this.endpoint(), this.headers(), this.buildBody(messages, o)),
+      { skipBreaker: opts?.skipBreaker },
     );
     const data = await resp.json().catch(() => null);
     return this.finish(data);
@@ -463,8 +508,9 @@ export abstract class BaseProvider implements LLMAdapter {
   async generateWithImage(messages: ChatMessage[], image: ImageInput, opts?: GenerateOpts): Promise<string> {
     this.precheck();
     const o = this.resolveOpts(opts);
-    const resp = await callWithRetry(() =>
-      this.httpPost(this.endpoint(), this.headers(), this.buildBody(messages, o, image)),
+    const resp = await callWithRetry(
+      () => this.httpPost(this.endpoint(), this.headers(), this.buildBody(messages, o, image)),
+      { skipBreaker: opts?.skipBreaker },
     );
     const data = await resp.json().catch(() => null);
     return this.finish(data);
@@ -495,9 +541,12 @@ export abstract class BaseProvider implements LLMAdapter {
           : `请只返回一个 JSON 对象，格式严格为 {"code": ${PING_PROBE_CODE}}，不要任何额外文字。`,
       },
     ];
+    // 2026-08-30：ping 是"模型恢复了没"的探测器，必须绕过熔断真实打一次——
+    // 否则跳闸期间连握手都被拦，永远探测不到恢复。调用成功会由 callWithRetry
+    // 自动 recordSuccess 合闸，任务立刻恢复全速，无需用户干预。
     const raw = vision
-      ? await this.generateWithImage(messages, await this.generateProbeImage(), o)
-      : await this.generate(messages, o);
+      ? await this.generateWithImage(messages, await this.generateProbeImage(), { ...o, skipBreaker: true })
+      : await this.generate(messages, { ...o, skipBreaker: true });
     const result = parseProbeResult(raw, vision ? PING_PROBE_CODE : null);
     if (!result.ok) {
       throw new LLMError(result.reason ?? '探测失败', { retryable: false });
